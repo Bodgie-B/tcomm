@@ -45,6 +45,10 @@ void Controller::begin(const Settings &s, const OwnState &own, const DogState &d
   settings_.notice_mask &= (uint8_t)((1u << kNoticeKinds) - 1);
   status_.restore(own);
   dog_.restore(dog);
+  for (int i = 0; i < 2; i++) {
+    nudge_[i] = DogNudge();
+    nudge_[i].inherited = dog_.state().dog[i].out;  // out across the restart (kDogWaitOutsideMs)
+  }
   mail_.restore(mail);
   retry_.set_seq((uint16_t)p_.random32());
   next_knock_ = (uint16_t)(p_.random32() | 1);
@@ -2457,6 +2461,9 @@ void Controller::tick_dog_nudge(uint32_t now, const WallTime &w) {
     const int16_t feels = feels_like_tenths(outside_.temp, outside_.hum);
     for (int i = 0; i < 2; i++) limit[i] = dog_limit_min(i, feels);
   }
+  // Just restarted with a dog already out and no reading yet: judge that outing on nothing until the
+  // first reading comes, or kDogWaitOutsideMs passes (then the flat limit, as before).
+  const bool wait_outside = !outside_.have && ms_diff(now, started_ms_) < (int32_t)kDogWaitOutsideMs;
   bool told = false;    // a dog went past the limit this tick: the Pi is told once, after the loop
   for (int i = 0; i < 2; i++) {
     DogNudge &n = nudge_[i];
@@ -2474,7 +2481,7 @@ void Controller::tick_dog_nudge(uint32_t now, const WallTime &w) {
     if (w.valid && d.since >= kClockFloor && w.utc >= d.since) secs = w.utc - d.since;
     else secs = (uint32_t)(ms_diff(now, n.out_mono) / 1000);
     uint32_t mins = secs / 60;
-    n.over_min = limit[i] > 0 && secs >= (uint32_t)limit[i] * 60u ? (uint16_t)(mins > 65535u ? 65535u : mins) : 0;
+    n.over_min = limit[i] > 0 && !(wait_outside && n.inherited) && secs >= (uint32_t)limit[i] * 60u ? (uint16_t)(mins > 65535u ? 65535u : mins) : 0;
     if (n.over_min && !n.noticed) {  // for the Pi, whatever the quiet hours or status say about the chime
       n.noticed = true;
       told = true;

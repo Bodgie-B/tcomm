@@ -780,6 +780,7 @@ class Controller : public CalendarSource {
     bool noticed = false;  // the Pi has been told about this outing
     uint32_t out_mono = 0;
     uint16_t over_min = 0;  // minutes out, only while past the limit; else 0
+    bool inherited = false;  // already out when this panel started (restored from flash): see kDogWaitOutsideMs
   };
   DogNudge nudge_[2];
   // Presence (upstairs, sensor fitted). pres_on_: the state below is live. near_ms_: the last time
@@ -842,6 +843,11 @@ const char *dog_name(Dog d);         // "LUCY", "BOTH DOGS"
 // the outside temperature, pulses, and the panel chimes. With an outside reading the limit is each
 // dog's own, from the feels-like temperature (Mike, 2026-11-22: dog_limit_min in core/dog.h).
 constexpr int kDogOutMinNormal = 30;   // no valid outside reading or no clock: elapsed time alone
+// After a restart, for an outing already under way, the panel waits this long for its first outside
+// reading before falling back to kDogOutMinNormal (Mike, 2026-12-10: an update restarted the panels with Lucy out 31 minutes at 43 F;
+// with no reading yet the flat 30 sent a false "out too long" to the phone, 22 s before the reading
+// came and put her limit back to 60). The Pi sends one a minute; three covers a missed one or two.
+constexpr uint32_t kDogWaitOutsideMs = 3u * 60u * 1000u;
 constexpr uint32_t kDogRingRepeatMin = 5;  // the five dings again this many minutes later, until the dog is in
 
 }  // namespace tc

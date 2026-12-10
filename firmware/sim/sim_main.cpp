@@ -522,14 +522,21 @@ static void strip_row() {
 }
 
 // Types on the calendar's keyboard (letters and spaces), by tapping its keys.
+// The middle of key row r (0 = q..p, 3 = ?123/space/Done), from the panel's own keyboard sizes, so a
+// taller keyboard can't leave this typing on the wrong rows again (2026-12-10: 58 px keys from y 216).
+static int key_row_y(int r) {
+  using namespace ui::detail;
+  return kKpTop + 8 + r * (kKeyH + kKeyGap) + kKeyH / 2;
+}
+
 static void type_keys(const char *s) {
   const char *rows[3] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
   const float x0[3] = {8, 48, 8 + 1.5f * 73.9f + 5};
-  const int ys[3] = {288 + 8 + 20, 288 + 53 + 20, 288 + 98 + 20};
+  const int ys[3] = {key_row_y(0), key_row_y(1), key_row_y(2)};
   for (const char *s0 = s; *s; s++) {
-    if (std::isupper((unsigned char)*s) && s != s0) tap(63, 288 + 98 + 20, 60);  // shift (the first letter has it)
+    if (std::isupper((unsigned char)*s) && s != s0) tap(63, key_row_y(2), 60);  // shift (the first letter has it)
     if (*s == ' ') {
-      tap(366, 288 + 143 + 20, 60);
+      tap(366, key_row_y(3), 60);
       continue;
     }
     for (int r = 0; r < 3; r++) {
@@ -543,9 +550,9 @@ static void type_keys(const char *s) {
 static void type_note(const char *s) {
   for (; *s; s++) {
     if (std::isdigit((unsigned char)*s)) {
-      tap(63, 288 + 143 + 20, 60);  // ?123
-      tap((int)(8 + ((*s - '1' + 10) % 10) * 78.9f + 37), 288 + 8 + 20, 60);
-      tap(63, 288 + 143 + 20, 60);  // ABC
+      tap(63, key_row_y(3), 60);  // ?123
+      tap((int)(8 + ((*s - '1' + 10) % 10) * 78.9f + 37), key_row_y(0), 60);
+      tap(63, key_row_y(3), 60);  // ABC
     } else {
       char one[2] = {*s, 0};
       type_keys(one);
@@ -1128,7 +1135,9 @@ int main(int argc, char **argv) {
     capture("cal_t7_saved");
     tap(400, 126 + 30 + 9 * 24 + 12 - 9 * 24 + 0);  // its block: 9 AM sits at the timeline's top
     capture("cal_t8_edit");
-    tap(107, 258);  // Delete event
+    // Layout B (2026-11-21): the editor opens typing, so Done first; Delete shows under the date row.
+    tap(703, key_row_y(3));  // Done
+    tap(95, 64 + 154 + 14);  // Delete event
     check(e && e->deleted, "Delete event deletes it");
     capture("cal_t9_deleted");
     tap(470, 442);  // Undo, on the toast
@@ -1179,11 +1188,11 @@ int main(int argc, char **argv) {
     tap(22 + 2 * 108 + 14, 146 + 3 * 63 + 10);  // its day
     tap(87, 400);                               // ADD EVENT
     type_keys("Piano");
-    tap(400, 219);  // TIME
+    tap(365, 64 + 114 + 17);  // TIME (layout B: the date row at screen 178)
     capture("cal_p1_time_picker");
     tap(212, 221);  // the hour, up: 10
     tap(710, 121);  // Done
-    tap(678, 258);  // the repeat bubble
+    tap(752, 64 + 114 + 17);  // the repeat button, the date row's right end
     tap(504, 219);  // Weekly
     capture("cal_p2_repeat_menu");
     tap(710, 121);  // Done
@@ -1196,7 +1205,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 7; i++) tap(90, 100, 120);  // a week on
     capture("cal_p4_next_week");
     tap(400, 200);  // its 10 AM block
-    tap(400, 219);  // TIME
+    tap(365, 64 + 114 + 17);  // TIME
     tap(212, 221);  // 11
     tap(710, 121);  // Done
     tap(730, 90);   // Save: asks
@@ -1596,16 +1605,17 @@ int main(int argc, char **argv) {
     check(ui::detail::g_sheet == ui::Sheet::Note, "a tap on the own calendar line opens the message editor");
     ui::open_sheet(ui::Sheet::None);
     pump(300);
-    // A dog out 25 minutes with 31 F outside (the limit is 15): the pill reads minutes and temperature and pulses.
+    // A dog out 35 minutes with 31 F outside (dog_limit_min: 30 from 25 to 34 F since 2026-11-22): the pill reads
+    // minutes and temperature and pulses.
     Setup cold = p3;
     cold.dog = Dog::Copper;
-    cold.dog_min = 25;
+    cold.dog_min = 35;
     start(cold);
-    check(g_h->panel.view().dog.alert && std::string(g_h->panel.view().dog.pill).find("COPPER OUT 25 min, ") == 0, "the pill shows the minutes and the temperature");
+    check(g_h->panel.view().dog.alert && std::string(g_h->panel.view().dog.pill).find("COPPER OUT 35 min, ") == 0, "the pill shows the minutes and the temperature");
     capture("75_dog_out_too_long");
     cold.dog = Dog::Both;
     start(cold);
-    check(std::string(g_h->panel.view().dog.pill).find("BOTH OUT 25 min") == 0, "both dogs out too long");
+    check(std::string(g_h->panel.view().dog.pill).find("BOTH OUT 35 min") == 0, "both dogs out too long");
     capture("76_both_dogs_out_too_long");
     std::printf("tile calendar line and dog nudge: %d failed\n", g_fails);
   }

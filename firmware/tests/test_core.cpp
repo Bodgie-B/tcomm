@@ -4614,6 +4614,49 @@ static void test_notice_kinds() {
     req_jump(p, 31 * 60);
     m = last_notice(p, NoticeKind::DogOut);
     CHECK(notices_of(p, NoticeKind::DogOut) == 3 && m && std::string(m->u.notice.text) == "LUCY");
+    // And the upstairs pill shows the minutes at the moment the phone is told (Mike, 2026-12-10).
+    CHECK(std::string(p.a.view().dog.pill).find("LUCY OUT 3") == 0 && p.a.view().dog.alert);
+  }
+  // Mike, 2026-12-10: an update restarted the panels with Lucy out 31 minutes at 43 F (her limit 60).
+  // With no outside reading yet the flat 30 applied, and the phone was told she was out too long, 22 s
+  // before the reading came and the pill went back to LUCY OUT. Now a restarted panel waits up to
+  // kDogWaitOutsideMs for its first reading before judging.
+  {
+    Pair p(1792670400u);
+    p.gw_acks = true;
+    DogState dog;
+    dog.dog[0] = DogOne{true, p.pa.w.utc - 31u * 60u, 1};
+    p.a.begin(p.sa, OwnState(), dog);
+    p.b.begin(p.sb, OwnState(), dog);
+    p.a.set_notice_kinds(all);
+    p.run(30000);  // the first 30 s after the restart: no reading yet
+    CHECK(notices_of(p, NoticeKind::DogOut) == 0);
+    CHECK(std::string(p.a.view().dog.pill) == "LUCY OUT" && !p.a.view().dog.alert);
+    gw_outside(p, p.pa.w.utc, 432, 72);  // 43 F: Lucy's limit is 60
+    p.run(200);
+    req_jump(p, 5 * 60);
+    p.run(200000);  // well past the wait
+    CHECK(notices_of(p, NoticeKind::DogOut) == 0);
+    CHECK(std::string(p.a.view().dog.pill) == "LUCY OUT");
+    req_jump(p, 25 * 60);  // past 60 minutes: now the phone and the pill together
+    const Msg *m = last_notice(p, NoticeKind::DogOut);
+    CHECK(notices_of(p, NoticeKind::DogOut) == 1 && m && std::string(m->u.notice.text) == "LUCY" && m->u.notice.value >= 60);
+    CHECK(std::string(p.a.view().dog.pill).find("LUCY OUT 6") == 0 && p.a.view().dog.alert);
+  }
+  // No reading at all after a restart: the flat 30 minutes still applies once the wait is over.
+  {
+    Pair p(1792670400u);
+    p.gw_acks = true;
+    DogState dog;
+    dog.dog[0] = DogOne{true, p.pa.w.utc - 31u * 60u, 1};
+    p.a.begin(p.sa, OwnState(), dog);
+    p.b.begin(p.sb, OwnState(), dog);
+    p.a.set_notice_kinds(all);
+    p.run(170000);
+    CHECK(notices_of(p, NoticeKind::DogOut) == 0);
+    p.run(20000);
+    CHECK(notices_of(p, NoticeKind::DogOut) == 1);
+    CHECK(std::string(p.a.view().dog.pill).find("LUCY OUT 3") == 0 && p.a.view().dog.alert);
   }
   // Status change on either floor (kind 6): the word, whose floor; not at start-up, not for the same status.
   {
