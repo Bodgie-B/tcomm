@@ -45,7 +45,7 @@ struct VoiceArrival {
 // (quiet and screen_off false without a clock). recording: this panel has a capture running.
 // banner: a doorbell banner is up (no extra ding).
 //  - Ding and wake only when Open or Busy, outside quiet hours and outside the screen's dark hours.
-//    Without a clock the ding still plays (at the capped volume, like the mail chime).
+//    Without a clock the ding still plays (at the capped volume).
 //  - The phone push only when Open or Busy, the clock is valid and it is outside quiet hours (the
 //    doorbell's rule, kVoicePushOpenBusyOnly); whatever the recording or the banner.
 VoiceArrival voice_arrival(Status own, bool clock_valid, bool quiet, bool screen_off, bool recording, bool banner);

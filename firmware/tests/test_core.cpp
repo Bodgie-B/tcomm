@@ -1764,7 +1764,7 @@ static void test_mail() {
   CHECK(p.b.mail().waiting && p.pb.saved_mail.waiting && p.pa.saved_mail.waiting);
   CHECK(p.a.view().mail.show && p.a.view().mail.solid && !p.a.view().mail.pulse);  // solid, steady
   CHECK(p.b.view().mail.show && p.b.view().mail.solid && p.b.view().mail.pulse);   // solid, fading
-  CHECK(p.pb.played.size() == played + 1 && p.pb.played.back().first == Sound::SoftChime);  // OPEN: a soft chime
+  CHECK(p.pb.played.size() == played);  // no sound (Mike, 2026-12-10: the ding set the dog off)
   CHECK(p.b.tap_mail());  // the tenant has it
   p.run(200);
   CHECK(!p.a.mail().waiting && !p.b.mail().waiting && !p.pa.saved_mail.waiting);
@@ -6834,13 +6834,13 @@ static void test_nomail() {
     p.run(300);
     CHECK(p.a.mail().waiting && !p.a.mail().none && p.b.mail().waiting && !p.b.mail().none);
     CHECK(!p.b.view().nomail.show && !p.a.view().nomail.active && p.b.view().mail.pulse);
-    CHECK(p.pb.played.size() == played_b + 1 && p.pb.played.back().first == Sound::SoftChime);  // mail still chimes
+    CHECK(p.pb.played.size() == played_b);  // mail is quiet too (2026-12-10)
     CHECK(!p.b.tap_nomail());
     CHECK(p.a.tap_nomail());  // no mail clears mail, on both, and is quiet again
     p.run(300);
     CHECK(p.a.mail().none && !p.a.mail().waiting && p.b.mail().none && !p.b.mail().waiting);
     CHECK(!p.b.view().mail.show && p.b.view().nomail.active && !p.a.view().mail.solid);
-    CHECK(p.pb.played.size() == played_b + 1);
+    CHECK(p.pb.played.size() == played_b);
     CHECK(notices_of(p, NoticeKind::Mail) == 5);  // no mail, no mail, no mail, mail, no mail: each marking once
   }
   // No wake: new mail wakes a dark downstairs screen, a no-mail mark does not.

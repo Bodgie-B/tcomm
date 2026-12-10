@@ -62,7 +62,7 @@ struct KnockAction {
 };
 
 // The table in Settings, by status alone. Since 2026-11-26 the doorbell itself goes by ring_rule;
-// the mail chime and the dog's dings still ask this one where a sound is allowed.
+// the dog's dings still ask this one where a sound is allowed.
 KnockAction knock_action(const Settings &s, Status own);
 
 // Mike, 2026-11-26: what a ring does on the RUNG panel, by its status and substatus.

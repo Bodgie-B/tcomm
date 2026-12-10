@@ -1596,19 +1596,15 @@ bool Controller::tap_nomail() {
   return true;
 }
 
-// New mail on the downstairs panel: wake the screen and a soft chime (Mike, 2026-10-26), by the
-// doorbell's rules for the tenant's status. The chime only where their doorbell would make a sound
-// (always the soft one), and the screen woken only where a knock would wake it, and as a knock
-// does: at night to the night level, not the daytime one a touch gives.
+// New mail on the downstairs panel: wake the screen (Mike, 2026-10-26), where a knock would wake it
+// and as a knock does: at night to the night level, not the daytime one a touch gives. No sound
+// (Mike, 2026-12-10: "it is not an urgent thing and the ding is getting the dog down there to bark");
+// the badge and the phone notice are enough.
 void Controller::mail_alert() {
   KnockAction a = knock_action(settings_, status_.state().status);
   if (a.wake) {
     mail_wake_ = true;
     mail_wake_at_ = p_.mono_ms();
-  }
-  if (a.chime != Chime::None) {
-    uint8_t v = current_volume();
-    p_.play(Sound::SoftChime, v > settings_.soft_chime_drop ? (uint8_t)(v - settings_.soft_chime_drop) : 0);
   }
 }
 
@@ -2487,7 +2483,7 @@ void Controller::tick_dog_nudge(uint32_t now, const WallTime &w) {
     // Only the dog's own floor makes the sound; the other panel shows the pill and nothing more.
     if (settings_.floor != (i == 0 ? Floor::Upstairs : Floor::Downstairs)) continue;
     if (n.rang && mins < n.rang_min + kDogRingRepeatMin) continue;
-    // The gate the mail chime uses: only where this panel's own status lets a doorbell make a
+    // The doorbell's gate: only where this panel's own status lets a doorbell make a
     // sound (Open, Busy). Not in quiet hours; the dog is still out when they end, so it rings
     // then. Without a clock, the volume's quiet-hours cap applies.
     KnockAction a = knock_action(settings_, status_.state().status);
