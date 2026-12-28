@@ -159,6 +159,11 @@ struct Ice {
   uint32_t failed_at = 0;  // when that was
 } g_ice;
 lv_obj_t *g_bell_cont, *g_bell_img, *g_bell_word, *g_bell_line;
+int g_bell_w = 0, g_bell_art_w = 0;  // the tile's width: as laid out, and as drawn
+// The kitchen light's button beside it, upstairs only (Mike, 2026-12-27).
+lv_obj_t *g_light, *g_light_img;
+Art g_light_art;
+int g_light_mode = -1;
 // Mike, 2026-11-26: the other floor's substatus in words in DOORBELL's place (BellView::words), and
 // whether its bell is off (dim bell, no press). -1: not set yet.
 char g_bell_words[20] = "DOORBELL";
@@ -706,6 +711,10 @@ void bell_event(lv_event_t *e) {
   else if (code == LV_EVENT_CLICKED && g_act) g_act->tap_bell();
 }
 
+void light_clicked(lv_event_t *) {
+  if (g_act) g_act->tap_light();
+}
+
 // Gear: tap opens Settings (or closes it, as an X); hold 2 s for clean-screen mode with a ring
 // filling around the gear (brief 10.8, PROPOSED trigger).
 void gear_tick(lv_timer_t *) {
@@ -1044,6 +1053,18 @@ void build_main() {
   g_bell_word = label(g_bell_cont, J30, hex(0xFBF1DC), 0, board_y(J30, 125.3f), "DOORBELL");
   center_x(g_bell_word, art::kSideW / 2, text_width("DOORBELL", J30));
   g_bell_line = label(g_bell_cont, B20, hex(0xFBF1DC), 0, board_y(B20, 163));  // the doorbell's progress, under the word
+
+  // The kitchen light's button, in the screen's lower right corner, level with the doorbell's foot.
+  g_light = box(scr, 788 - art::kLightW, 279 + art::kFloorH - art::kLightH, art::kLightW, art::kLightH, hex(0), 24);
+  lv_obj_set_style_bg_opa(g_light, LV_OPA_80, 0);
+  lv_obj_add_flag(g_light, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_translate_y(g_light, 6, LV_STATE_PRESSED);
+  lv_obj_set_style_border_width(g_light, 5, LV_STATE_PRESSED);
+  lv_obj_set_style_pad_all(g_light, -5, LV_STATE_PRESSED);  // the border would push the bulb over
+  lv_obj_add_event_cb(g_light, light_clicked, LV_EVENT_CLICKED, nullptr);
+  g_light_art.make(art::kBulbW, art::kBulbH, true);
+  g_light_img = image(g_light, (art::kLightW - art::kBulbW) / 2, (art::kLightH - art::kBulbH) / 2);
+  show(g_light, false);
 
   // Last, so the glow lies over everything on the main screen (sheets and banners are on the top
   // layer, above it). It follows the sky: placed when the sky's new drawing goes up.
@@ -1458,7 +1479,43 @@ void bell_shake() {
   lv_anim_start(&a);
 }
 
+// Two lines when t is too wide: broken at the space that leaves the shorter longest line.
+void two_lines(const char *t, const lv_font_t *f, char *out, size_t cap) {
+  snprintf(out, cap, "%s", t);
+  int best = -1, best_w = 0;
+  for (int i = 0; out[i]; i++) {
+    if (out[i] != ' ') continue;
+    out[i] = '\n';
+    const int w = text_width(out, f);
+    if (best < 0 || w < best_w) best = i, best_w = w;
+    out[i] = ' ';
+  }
+  if (best >= 0) out[best] = '\n';
+}
+
+void render_light(const View &v) {
+  const bool on = v.me == Floor::Upstairs && g_bell_mode >= 0;
+  if (on && g_light_mode != g_bell_mode) {  // its colours change with the doorbell's
+    const theme::Palette &pal = theme::palette((Mode)g_bell_mode);
+    lv_obj_set_style_bg_color(g_light, C(pal.doorbell), 0);
+    lv_obj_set_style_border_color(g_light, C(pal.gold), LV_STATE_PRESSED);
+    art::bulb(g_light_art.cv, pal.gold, pal.door_text);
+    g_light_art.show(g_light_img);
+    g_light_mode = g_bell_mode;
+  }
+  show(g_light, on);
+}
+
 void render_bell(const View &v) {
+  // Upstairs it makes room for the light's button. The floor can change in Settings.
+  const int w = v.me == Floor::Upstairs ? art::kBellSmallW : art::kSideW;
+  const bool relay = w != g_bell_w;
+  if (relay) {
+    g_bell_w = w;
+    lv_obj_set_width(g_bell_cont, w);
+    lv_obj_set_x(g_bell_pic, art::kBellPicX - (art::kSideW - w) / 2);
+    g_bell_words[0] = 0;  // the words are laid out again below
+  }
   ArtJob done;
   if (g_art[kSlotBell].take(done)) {
     bool pressed = lv_obj_has_state(g_bell_cont, LV_STATE_PRESSED);
@@ -1468,15 +1525,17 @@ void render_bell(const View &v) {
     set_text_color(g_bell_word, theme::palette(done.mode).door_text);
     if (g_bell_mode < 0) show(g_bell_cont, true);
     g_bell_mode = (int)done.mode;
+    g_bell_art_w = done.w;
     g_bell_warn = -1;
   }
-  if (g_bell_mode != (int)g_mode && g_art[kSlotBell].idle()) {
+  if ((g_bell_mode != (int)g_mode || g_bell_art_w != g_bell_w) && g_art[kSlotBell].idle()) {
     if (gfx::Canvas *cv = spare_claim(kSlotBell, art::kSideW, art::kFloorH, true)) {
       ArtJob j;
       j.kind = ArtKind::Bell;
       j.cv = cv;
       j.cv2 = &g_spare.view[1];
       j.mode = g_mode;
+      j.w = g_bell_w;
       g_art[kSlotBell].submit(j);
     }
   }
@@ -1484,24 +1543,52 @@ void render_bell(const View &v) {
   const theme::Palette &pal = theme::palette((Mode)g_bell_mode);
   // No subtitle at rest (brief): the line only shows the doorbell's progress or a missed ring.
   const char *line = v.bell.line[0] ? v.bell.line : v.bell.missed;
-  if (strcmp(lv_label_get_text(g_bell_line), line) != 0) {
+  const char *want = v.bell.words[0] ? v.bell.words : "DOORBELL";
+  // In the narrow tile a phrase on two lines has no room for a line under it, so it goes small then.
+  static bool had_line = false;
+  const bool has_line = line[0] != 0;
+  const bool new_words = strcmp(want, g_bell_words) != 0 || has_line != had_line;
+  had_line = has_line;
+  if (new_words || strcmp(lv_label_get_text(g_bell_line), line) != 0) {
+    // At B20 in the wide tile, as always; in the narrow one the largest that fits.
+    const lv_font_t *const fonts[4] = {B20, B18, B16, B14};
+    const int px[4] = {20, 18, 16, 14};
+    int fi = 0;
+    while (fi < 3 && text_width(line, fonts[fi]) > w - 16) fi++;
+    lv_obj_set_style_text_font(g_bell_line, fonts[fi], 0);
     set_text(g_bell_line, line);
-    center_x(g_bell_line, art::kSideW / 2, text_width(line, B20));
+    lv_obj_set_y(g_bell_line, board_y(fonts[fi], 163 + (20 - px[fi]) * 0.95f));
+    center_x(g_bell_line, w / 2, text_width(line, fonts[fi]));
   }
   // The words: DOORBELL's J30 when they fit the tile with a margin, else the largest that does, on
   // DOORBELL's baseline.
   {
-    const char *want = v.bell.words[0] ? v.bell.words : "DOORBELL";
-    if (strcmp(want, g_bell_words) != 0) {
+    if (new_words) {
       snprintf(g_bell_words, sizeof(g_bell_words), "%s", want);
       const lv_font_t *const fonts[4] = {J30, J28, J24, J23};
       const float sizes[4] = {30, 28, 24, 23};
       int fi = 0;
-      while (fi < 3 && text_width(want, fonts[fi]) > art::kSideW - 24) fi++;
+      while (fi < 3 && text_width(want, fonts[fi]) > w - 20) fi++;
+      // A phrase too long for the narrow tile goes on two lines, close together, under the ring.
+      const bool wide = text_width(want, fonts[fi]) > w - 12, two = wide && !has_line;
+      char broken[sizeof(g_bell_words)];
+      if (two) two_lines(want, fonts[fi], broken, sizeof(broken));
+      const char *shown = two ? broken : want;
+      if (wide && has_line) {
+        const lv_font_t *f = text_width(want, B18) <= w - 12 ? B18 : text_width(want, B16) <= w - 12 ? B16 : B14;
+        lv_obj_set_style_text_font(g_bell_word, f, 0);
+        lv_obj_set_style_text_line_space(g_bell_word, 0, 0);
+        set_text(g_bell_word, want);
+        lv_obj_set_y(g_bell_word, board_y(f, f == B18 ? 140.3f : f == B16 ? 142.2f : 144.1f));
+        center_x(g_bell_word, w / 2, text_width(want, f));
+      } else {
       lv_obj_set_style_text_font(g_bell_word, fonts[fi], 0);
-      set_text(g_bell_word, want);
-      lv_obj_set_y(g_bell_word, board_y(fonts[fi], 125.3f + (30 - sizes[fi]) * 1.07f));
-      center_x(g_bell_word, art::kSideW / 2, text_width(want, fonts[fi]));
+      lv_obj_set_style_text_align(g_bell_word, LV_TEXT_ALIGN_CENTER, 0);
+      lv_obj_set_style_text_line_space(g_bell_word, two ? 21 - lv_font_get_line_height(fonts[fi]) : 0, 0);
+      set_text(g_bell_word, shown);
+      lv_obj_set_y(g_bell_word, board_y(fonts[fi], (two ? 117.0f : 125.3f) + (30 - sizes[fi]) * 1.07f));
+      center_x(g_bell_word, w / 2, text_width(shown, fonts[fi]));
+      }
     }
     const int off = v.bell.off ? 1 : 0;
     if (off != g_bell_off) {
@@ -1633,6 +1720,7 @@ void main_tiles_visible(bool on) {
   for (FloorTile &t : g_tile) show(t.cont, on && t.key >= 0);
   show(g_out_cont, on && g_out_mode >= 0);
   show(g_bell_cont, on && g_bell_mode >= 0);
+  show(g_light, on && g_bell_mode >= 0 && g_bell_w == art::kBellSmallW);
 }
 
 }  // namespace detail
@@ -1679,6 +1767,7 @@ void render(const Frame &f) {
     }
   }
   render_bell(v);
+  render_light(v);
   cal_render(mode_changed);
   if (cal_covering()) main_tiles_visible(false);  // a tile whose first art just arrived stays hidden
   render_banner(v, mode_changed);

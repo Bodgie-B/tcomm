@@ -33,6 +33,14 @@ g++ -std=c++17 -O1 -g -Wall -Wextra -I "$SRC" tests/test_icicles.cpp "$SRC"/ui/a
   "$SRC"/ui/theme.cpp "$SRC"/gfx/canvas.cpp "$SRC"/core/*.cpp -o "$H/test_icicles.exe"
 "$H/test_icicles.exe"
 
+# The comfort chart's outline: the fit of the comfort edges to the survey's answers (Mike, 2026-12-10)
+g++ -std=c++17 -O1 -g -Wall -Wextra -I "$SRC" tests/test_comfort_fit.cpp "$SRC"/core/*.cpp -o "$H/test_comfort_fit.exe"
+"$H/test_comfort_fit.exe"
+
+# The upstairs screen picture: the TQ65 codec and the part formats (Mike, 2026-12-15)
+g++ -std=c++17 -O1 -g -Wall -Wextra -I "$SRC" tests/test_screen_shot.cpp "$SRC"/core/*.cpp -o "$H/test_screen_shot.exe"
+"$H/test_screen_shot.exe"
+
 # The ESP32-C6 gateway's logic, with the panels' own wire-format code
 g++ -std=c++17 -O1 -g -Wall -Wextra -I "$SRC" -I ../gateway/gateway-c6/src ../gateway/tests/test_gateway.cpp \
   ../gateway/gateway-c6/src/gw/*.cpp "$SRC"/core/protocol.cpp "$SRC"/core/events.cpp "$SRC"/core/civil.cpp \

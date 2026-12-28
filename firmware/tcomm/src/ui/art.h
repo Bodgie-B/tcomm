@@ -30,7 +30,11 @@ void strip(gfx::Canvas &c, tc::Phase ph, float p, bool moon, bool dog_out, float
 void day_icon(gfx::Canvas &c, tc::DayIcon i, float x, float y, float size);
 void floor_tile(gfx::Canvas &c, tc::Floor f, int status_or_nosignal, tc::Mode m);  // 514 x 193, 90 %
 void outside_tile(gfx::Canvas &c, tc::Mode m);                                    // 250 x 193, 90 %
-void bell_tile(gfx::Canvas &c, tc::Mode m, bool pressed);  // 250 x 193: 80 % behind, the ring solid
+void bell_tile(gfx::Canvas &c, tc::Mode m, bool pressed, int w = kSideW);  // w x 193: 80 % behind, the ring solid
+// Mike, 2026-12-27: upstairs the doorbell is narrower and the kitchen light's button sits in the
+// screen's lower right corner beside it. Downstairs keeps the full width and has no button.
+constexpr int kBellSmallW = 166, kLightW = 74, kLightH = 104, kBulbW = 46, kBulbH = 64;
+void bulb(gfx::Canvas &c, gfx::Color glass, gfx::Color base);  // kBulbW x kBulbH
 // The doorbell's bell, its own picture so it can shake and turn red (Mike, 2026-10-26): kBellPic
 // square, placed at tile (kBellPicX, kBellPicY) it sits where the boards have it.
 constexpr int kBellPic = 56, kBellPicX = 97, kBellPicY = 54;

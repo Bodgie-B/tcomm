@@ -73,7 +73,11 @@ void Controller::begin(const Settings &s, const OwnState &own, const DogState &d
   // Voice notes: xfers start somewhere new each boot (a C6 that kept a session from before a restart
   // never takes the new job's frames for it), the saved inbox comes back, and on the downstairs auto
   // route the first ping goes out a few seconds after start-up.
-  vxfer_ = (uint8_t)(p_.random32() % 255);
+  // Recordings use xfers 1-199 and file copies 200-255 (Mike, 2026-12-10, file_send.h): each starts
+  // somewhere new in its own range.
+  vxfer_ = (uint8_t)(1 + p_.random32() % kVoiceXferMax);
+  store_->fxfer = (uint8_t)(kFileXferMin + p_.random32() % (kFileXferMax - kFileXferMin + 1));
+  if (settings_.floor == Floor::Upstairs) comfort_send_later(kComfortSendBootMs);  // comfort.csv to the Pi, once
   {
     VoiceInboxData d;
     if (p_.load_voice_inbox(d)) restore_voice_inbox(d);
@@ -121,6 +125,11 @@ void Controller::tick() {
     if (r.type == MsgType::Notice) {
       // No gateway answered: the notice is dropped. Never No signal: it wasn't for the other panel.
       p_.log("notice: no ACK from the gateway, dropped");
+      if (light_seq_ && r.seq == light_seq_ && ms_diff(now, light_at_) < 60000) {
+        light_seq_ = 0;
+        snprintf(toast_, sizeof(toast_), "Couldn't reach the kitchen light");
+        toast_until_ = now + 5000;
+      }
       continue;
     }
     if (r.type == MsgType::Rooms) {  // the same: never No signal. tick_rooms tries again later.
@@ -153,6 +162,8 @@ void Controller::tick() {
   tick_presence(now);
   tick_rooms(now, w);
   tick_voice(now, w);
+  tick_comfort_send(now);
+  tick_shot(now);  // after the copy's tick, which ticks the shared FileTx
   update_agenda(w);
   build_view();
   if (!backlight_set_ || view_.backlight != last_backlight_) {
@@ -166,6 +177,9 @@ void Controller::tick() {
 // Radio
 
 Controller::~Controller() {
+  store_->shot_auto = false;  // nothing is tried again while closing
+  shot_end(p_.mono_ms());
+  comfort_send_free();
   p_.free_big(events_.memory());
   for (ArchFile &a : arch_) p_.free_big(a.ev);
   store_->~Store();
@@ -844,6 +858,8 @@ void Controller::handle(const Msg &m) {
       if (m.sender != peer) return;
       bool had_state = peer_.known;
       Status was = peer_.st.status;
+      const Sub was_sub = peer_.st.sub;
+      const uint32_t was_until = peer_.st.until;
       peer_.known = true;
       want_peer_state_ = false;
       if (had_state && was != (Status)m.u.state.status)
@@ -853,6 +869,12 @@ void Controller::handle(const Msg &m) {
       peer_.st.until = m.u.state.until;
       peer_.st.fallback = (Status)m.u.state.fallback;
       peer_.st.sub = (Sub)m.u.state.sub;  // the status's default from a panel that doesn't send it
+      // Mike, 2026-12-16: a new main screen picture to the Pi each time downstairs changes its status,
+      // substatus or timer, and one for the first STATE since start-up. A resend with the same values
+      // (the periodic ones, a PleaseReply answer) makes none. Upstairs only.
+      if (settings_.floor == Floor::Upstairs &&
+          (!had_state || was != peer_.st.status || was_sub != peer_.st.sub || was_until != peer_.st.until))
+        shot_auto_change(!had_state, now);
       {
         // It reads the substatus byte now (just updated, or first heard): if ours isn't the default,
         // the STATE it last had from us didn't say so. A STATE asking for a reply gets ours below.
@@ -973,6 +995,7 @@ void Controller::handle(const Msg &m) {
       if (len) p_.append_line(kComfortFile, kComfortCsvHeader, line);
       comfort_count_ = a.n;
       p_.save_comfort_count(a.n);
+      comfort_send_later(kComfortSendAfterMs);  // the Pi's copy follows (Mike, 2026-12-10)
       break;
     }
     case MsgType::ComfortDel: {
@@ -988,6 +1011,7 @@ void Controller::handle(const Msg &m) {
       char text[24];
       comfort_removed_text(m.u.comfort_del.removed, m.u.comfort_del.offset, text, sizeof(text));
       p_.set_csv_field(kComfortFile, n, kComfortRemovedColumn, text);
+      comfort_send_later(kComfortSendAfterMs);  // the Pi's copy follows (Mike, 2026-12-10)
       break;
     }
     case MsgType::Update: {
@@ -1235,6 +1259,32 @@ bool Controller::choose_sub(Sub s) {
   if (!status_.choose_sub(s, p_.wall(), p_.mono_ms())) return false;
   own_changed(before);
   return true;
+}
+
+// The kitchen light's button (Mike, 2026-12-27). A NOTICE of the status kind with the text KITCHEN
+// LIGHT: the C6 passes it on as it is (no new gateway firmware), gate_lights.py on the Pi acts on it
+// and the phone pushes ignore it. Sent whatever the notice mask says: it is a button, not a house
+// event. value is the tap's id, so a frame sent twice is one tap. The Pi decides on or off.
+void Controller::tap_light() {
+  touch();
+  if (settings_.floor != Floor::Upstairs) return;
+  const uint32_t now = p_.mono_ms();
+  if (light_id_ && ms_diff(now, light_at_) < 800) return;  // a double tap would be on and straight off
+  if (!light_id_) light_id_ = (uint16_t)(p_.random32() & 0x7FFF);
+  light_id_ = (uint16_t)(light_id_ % 0x7FFF + 1);          // 1 to 32767: value is an i16
+  light_at_ = now;
+  WallTime w = p_.wall();
+  Msg m;
+  m.type = MsgType::Notice;
+  m.u.notice.kind = (uint8_t)NoticeKind::Status;
+  m.u.notice.floor = (uint8_t)Floor::Upstairs;
+  m.u.notice.value = (int16_t)light_id_;
+  m.u.notice.time = w.valid ? w.utc : 0;
+  static const char kText[] = "KITCHEN LIGHT";
+  memcpy(m.u.notice.text, kText, sizeof(kText));
+  m.u.notice.text_len = (uint8_t)(sizeof(kText) - 1);
+  light_seq_ = retry_.push(m, me(), now);
+  if (!light_seq_) p_.log("kitchen light: too many notices waiting, dropped");
 }
 
 void Controller::tap_bell() {
@@ -1703,6 +1753,17 @@ void Controller::apply_settings(const Settings &s) {
     ring_dismissed_id_ = 0;
     // Voice: a job, a SAY or a PUSH in flight carries the old floor; the inbox stays this panel's.
     if (vjob_) voice_cancel();
+    // comfort.csv to the Pi: a copy under way carries the old floor; only upstairs sends.
+    // So does a screen picture (Mike, 2026-12-15): it ends, and a waiting request is dropped.
+    if (store_->shot_phase != kShotIdle) shot_stop("the floor changed", p_.mono_ms());
+    store_->shot_want = false;
+    store_->sauto_on = false;  // and an automatic one waiting (Mike, 2026-12-16)
+    store_->ftx.cancel(VoiceAbort::User, p_.mono_ms(), vlink_);
+    store_->ftx.reset();
+    comfort_send_free();
+    store_->fdue = false;
+    store_->ffails = 0;
+    if (settings_.floor == Floor::Upstairs) comfort_send_later(kComfortSendBootMs);
     vout_.clear();
     vsay_id_ = 0;
     vpeer_voice_ = false;
@@ -1804,14 +1865,22 @@ void Controller::on_voice(const uint8_t *data, size_t len) {
   }
   if (m.sender == peer) heard_from_peer();  // a relayed frame or a SAY: the other panel is there
   switch (m.type) {
-    case VType::Ack:
-      if (voice_from_gateway(m)) vtx_.on_ack(m, now);
+    case VType::Ack:  // xfers 200-255 are file copies (file_send.h), never the recorder's
+      if (!voice_from_gateway(m)) break;
+      if (file_xfer(m.u.ack.xfer)) store_->ftx.on_ack(m, now);
+      else vtx_.on_ack(m, now);
       break;
     case VType::Abort:
-      if (voice_from_gateway(m)) vtx_.on_abort(m, now);
+      if (!voice_from_gateway(m)) break;
+      if (file_xfer(m.u.abort.xfer)) store_->ftx.on_abort(m, now);
+      else vtx_.on_abort(m, now);
       break;
     case VType::Text: {
       if (!voice_from_gateway(m)) break;
+      if (file_xfer(m.u.text.xfer)) {  // no text belongs to a file copy: answered "gone" so the C6 stops, else ignored
+        voice_send_got(m.sender, (uint8_t)VType::Text, voice_text_key(m.u.text.xfer, m.u.text.status), VoiceGotResult::Gone);
+        break;
+      }
       VoiceTextIs r = vtx_.on_text(m, now);
       // Always answered (a lost GOT means the C6 tries again); a dead xfer's text is "gone" and ignored.
       voice_send_got(m.sender, (uint8_t)VType::Text, voice_text_key(m.u.text.xfer, m.u.text.status),
@@ -1845,6 +1914,15 @@ void Controller::on_voice(const uint8_t *data, size_t len) {
     case VType::Dismiss: {
       // A phone's Got it (phone_bell, the bridge, the C6). Only from the gateway's side.
       if (!voice_from_gateway(m)) break;
+      // The reserved block is a screen picture request from the Pi (Mike, 2026-12-15; screen_shot.h),
+      // never an inbox message: taken here (Ok, a repeat too) or "gone" when this panel can't take them.
+      if (shot_msg(m.u.dismiss.id)) {
+        const uint16_t r = shot_msg_id(m.u.dismiss.id);
+        const bool take = settings_.floor == Floor::Upstairs && r != 0;
+        if (take) shot_take(r, now);
+        voice_send_got(m.sender, (uint8_t)VType::Dismiss, m.u.dismiss.id, take ? VoiceGotResult::Ok : VoiceGotResult::Gone);
+        break;
+      }
       bool removed = vinbox_.remove(m.u.dismiss.id);
       if (removed) {
         voice_save_inbox();
@@ -1897,7 +1975,8 @@ void Controller::voice_test_arrival(const char *text) {
   if (len > kVoiceTextMax) len = kVoiceTextMax;
   if (!len) return;
   WallTime w = p_.wall();
-  const uint32_t id = p_.random32() | 1u;
+  uint32_t id = p_.random32() | 1u;
+  while (shot_msg(id)) id = p_.random32() | 1u;  // the picture requests' block (Mike, 2026-12-15)
   bool dropped = false;
   VoiceAdd r = vinbox_.add(id, w.valid ? w.utc : 0, (uint8_t)other_floor(settings_.floor), text, (uint8_t)len, &dropped);
   if (r != VoiceAdd::Added) return;
@@ -1949,6 +2028,17 @@ bool Controller::voice_press(VoicePurpose purpose) {
     return false;
   }
   const uint32_t now = p_.mono_ms();
+  // A comfort.csv copy on its way gives the floor's C6 session to the recording: stopped, tried again later.
+  // Before the clip's memory is asked for, so the copy's VoiceRec (up to about 63 KB) is freed first and
+  // the two are never held together (review fix, 2026-12-10).
+  // A screen picture gives way the same, its memory freed before the clip's (Mike, 2026-12-15).
+  if (store_->shot_phase != kShotIdle) shot_stop("a voice recording", now);
+  if (store_->ftx.active() && store_->fkind == kFileComfort) {
+    store_->ftx.cancel(VoiceAbort::User, now, vlink_);
+    p_.log("comfort send: stopped for a voice recording, again in a minute");
+    comfort_send_end(now);
+    comfort_send_later(kComfortSendAfterMs);
+  }
   // The codec (mu-law when the gateway takes it, else ADPCM; serial `voice codec` by hand) sets the
   // clip's size: mu-law 210 chunks (about 51 KB of PSRAM), ADPCM 104.
   const uint8_t codec = (uint8_t)voice_codec();
@@ -1962,7 +2052,7 @@ bool Controller::voice_press(VoicePurpose purpose) {
     voice_set_ui(VoiceUi::Error, VoiceErr::NoMemory);
     return false;
   }
-  vxfer_ = (uint8_t)(vxfer_ % 255 + 1);
+  vxfer_ = voice_xfer_after(vxfer_);  // 1-199: 200-255 are file copies (Mike, 2026-12-10)
   const uint8_t hop = voice_hop();
   rec->xfer = vxfer_;
   rec->floor = (uint8_t)settings_.floor;
@@ -2035,7 +2125,7 @@ bool Controller::voice_send(const char *text) {
   m.u.say.len = (uint8_t)n;
   m.u.say.text[n] = 0;
   uint32_t id = 0;
-  while (!id) id = p_.random32();
+  while (!id || shot_msg(id)) id = p_.random32();  // never in the picture requests' block (Mike, 2026-12-15)
   m.u.say.id = id;
   WallTime w = p_.wall();
   m.u.say.time = w.valid ? w.utc : 0;
@@ -2275,6 +2365,786 @@ void Controller::voice_report(char *out, size_t n) {
            vgw_heard_ ? "takes voice (its hello)" : vpeer_gw_voice_ ? "takes voice (upstairs heard it)" : "no voice hello, nothing sent to it",
            !voice_gateway_ok() ? "" : voice_gateway_mulaw() ? ", mu-law too" : ", ADPCM only",
            voice_codec() == VoiceCodec::Mulaw ? "1 mu-law" : "2 ADPCM", store_->vcodec ? " by hand" : "");
+}
+
+// ---------------------------------------------------------------------------------------------
+// comfort.csv to the Pi over the voice link (Mike, 2026-12-10; core/file_send.h). Upstairs only: it
+// keeps the same file as downstairs and talks to the gateway directly. The file is read in parts
+// (Platform::read_file_part) straight into the job's VoiceRec, which is freed when the job ends.
+
+void Controller::comfort_send_later(uint32_t delay_ms) {
+  if (settings_.floor != Floor::Upstairs) return;
+  Store &st = *store_;
+  const uint32_t at = p_.mono_ms() + delay_ms;
+  if (st.fdue && ms_diff(at, st.fat) >= 0) return;  // an earlier one is already wanted
+  st.fdue = true;
+  st.fat = at;
+}
+
+bool Controller::comfort_send_blocked() const {
+  const Store &st = *store_;
+  const bool relaying = st.frelay_seen && !ms_reached(p_.mono_ms(), st.frelay_at + kComfortRelayQuietMs);
+  return vjob_ || vrec_ || vsay_id_ || vout_.used() > 0 || both_wait_ || update_wait_ || relaying;
+}
+
+void Controller::comfort_send_free() {
+  Store &st = *store_;
+  if (!st.frec || st.fkind == kFileShot) return;  // a screen picture's: shot_end frees it
+  voice_rec_destroy(st.frec);
+  p_.free_big(st.frec);
+  st.frec = nullptr;
+  st.fkind = kFileNone;
+}
+
+namespace {
+// Platform::read_file_part as the payload builder's source.
+class PlatformFile : public FileSource {
+ public:
+  PlatformFile(Platform &p, const char *name) : p_(p), name_(name) {}
+  size_t read_at(size_t off, uint8_t *out, size_t n) override {
+    size_t size = 0;
+    return p_.read_file_part(name_, off, out, n, size);
+  }
+
+ private:
+  Platform &p_;
+  const char *name_;
+};
+}  // namespace
+
+// The wait after `fails` failures in a row: 2, 4, 8 ... minutes, at most 60 (Mike, 2026-12-10).
+static uint32_t comfort_backoff_min(uint8_t fails) {
+  return fails >= 6 ? Controller::kComfortSendBackoffMaxMin : 1u << fails;
+}
+
+int Controller::comfort_send_start(uint32_t now) {
+  Store &st = *store_;
+  char line[112];
+  size_t size = 0;
+  p_.read_file_part(kComfortSendName, 0, nullptr, 0, size);
+  if (size == 0) {
+    p_.log("comfort send: comfort.csv is empty or missing here, nothing sent");
+    return 0;
+  }
+  const size_t bound = file_payload_bound(kComfortSendName, size);
+  const int nch = file_chunks(bound);
+  if (!bound || !voice_chunks_ok(nch)) return -1;
+  const size_t bytes = voice_rec_bytes((uint8_t)nch);
+  void *mem = p_.alloc_big(bytes);
+  VoiceRec *rec = voice_rec_init(mem, bytes, (uint8_t)nch);
+  if (!rec) {
+    p_.free_big(mem);
+    snprintf(line, sizeof(line), "comfort send: no memory for %lu bytes, tried again later", (unsigned long)bytes);
+    p_.log(line);
+    return -1;
+  }
+  PlatformFile src(p_, kComfortSendName);
+  FilePayload pay;
+  int used = 0;
+  if (file_payload_build(kComfortSendName, size, src, file_rec_area(rec), file_rec_area_cap(rec), pay))
+    used = file_rec_spread(rec, pay.len);
+  if (!used) {
+    voice_rec_destroy(rec);
+    p_.free_big(mem);
+    snprintf(line, sizeof(line), "comfort send: comfort.csv (%lu bytes) could not be read or cut, tried again later",
+             (unsigned long)size);
+    p_.log(line);
+    return -1;
+  }
+  st.fxfer = file_xfer_after(st.fxfer);
+  rec->xfer = st.fxfer;
+  rec->floor = (uint8_t)settings_.floor;
+  rec->sender = me();
+  rec->to = kSenderGateway;  // upstairs always talks to the gateway directly
+  rec->codec = (uint8_t)VoiceCodec::Mulaw;
+  rec->chunk_samples = kVoiceChunkSamplesMulaw;
+  rec->max_chunks = (uint8_t)used;
+  rec->n_samples.store((uint16_t)pay.len, std::memory_order_release);
+  rec->press_ms = now;
+  st.frec = rec;
+  st.fkind = kFileComfort;
+  st.fpay = pay;
+  st.fstart = now;
+  snprintf(line, sizeof(line), "comfort send: x=%u, %lu bytes of %lu (%lu lines%s), %d chunks", (unsigned)rec->xfer,
+           (unsigned long)pay.file_len, (unsigned long)size, (unsigned long)pay.lines,
+           pay.trimmed ? ", the newest that fit" : "", used);
+  p_.log(line);
+  st.ftx.start(rec, now, vlink_);
+  return 1;
+}
+
+void Controller::comfort_send_end(uint32_t now) {
+  Store &st = *store_;
+  FileTx &f = st.ftx;
+  if (!f.ended() || st.fkind == kFileShot) return;  // a screen picture's part: tick_shot takes it
+  const bool done = f.phase() == FileTxPhase::Done;
+  const bool cancelled = !done && f.err() == VoiceErr::None;
+  char line[144];
+  if (done) {
+    st.fsent++;
+    st.ffails = 0;
+    snprintf(line, sizeof(line), "comfort send: x=%u sent, %lu bytes in %lu ms, %lu resends", (unsigned)f.xfer(),
+             (unsigned long)st.fpay.len, (unsigned long)ms_diff(now, st.fstart), (unsigned long)f.stats().resends);
+    p_.log(line);
+  } else if (!cancelled) {
+    st.ffailed++;
+    if (st.ffails < 255) st.ffails++;
+    const uint32_t min = comfort_backoff_min(st.ffails);
+    snprintf(line, sizeof(line), "comfort send: x=%u failed (%s), %lu bytes, again in %lu min", (unsigned)f.xfer(),
+             voice_err_word(f.err()), (unsigned long)st.fpay.len, (unsigned long)min);
+    p_.log(line);
+    comfort_send_later(min * 60000u);
+  }
+  f.reset();
+  comfort_send_free();
+}
+
+void Controller::tick_comfort_send(uint32_t now) {
+  Store &st = *store_;
+  // Upstairs relaying a downstairs recording (the vrelay task, never through here) shares the air cap:
+  // a copy under way stops for it, as for this panel's own recording (review fix, 2026-12-10).
+  const uint32_t relayed = p_.voice_relayed();
+  if (st.frelay_init && relayed != st.frelay_n) {
+    st.frelay_seen = true;
+    st.frelay_at = now;
+    if (st.ftx.active() && st.fkind == kFileComfort) {  // a screen picture stops in tick_shot
+      st.ftx.cancel(VoiceAbort::User, now, vlink_);
+      p_.log("comfort send: stopped for a relayed recording, again in a minute");
+      comfort_send_end(now);
+      comfort_send_later(kComfortSendAfterMs);
+    }
+  }
+  st.frelay_n = relayed;
+  st.frelay_init = true;
+  st.ftx.tick(now, vlink_);  // also when idle: a job given up still sends its VOICE_ABORTs
+  if (st.ftx.ended()) comfort_send_end(now);
+  if (st.ftx.active() || !st.fdue || settings_.floor != Floor::Upstairs || !ms_reached(now, st.fat)) return;
+  // A screen picture running or asked for goes first (Mike, 2026-12-15): the copy stays due until it ends.
+  // So does an automatic one that's due and only waits for the link (Mike, 2026-12-16).
+  if (st.shot_phase != kShotIdle || st.shot_want || (st.sauto_on && st.sauto_ready)) return;
+  if (comfort_send_blocked()) {  // the floor's C6 session or the radio is busy: look again shortly
+    st.fat = now + kComfortSendWaitMs;
+    return;
+  }
+  if (!(vgw_heard_ && st.vgw_mulaw)) {  // only over a gateway that takes mu-law (its hello)
+    if (!st.fmulaw_logged) p_.log("comfort send: waiting, the gateway has not said it takes mu-law");
+    st.fmulaw_logged = true;
+    st.fat = now + kComfortSendNoMulawMs;
+    return;
+  }
+  st.fmulaw_logged = false;
+  st.fdue = false;  // taken: an answer that comes during the job asks for another
+  if (comfort_send_start(now) < 0) {  // no memory, or the card would not read: as a failed copy
+    st.ffailed++;
+    if (st.ffails < 255) st.ffails++;
+    comfort_send_later(comfort_backoff_min(st.ffails) * 60000u);
+  }  // 0: nothing to send until an answer comes
+}
+
+bool Controller::comfort_send_now(char *out, size_t n) {
+  Store &st = *store_;
+  if (settings_.floor != Floor::Upstairs) {
+    snprintf(out, n, "comfortsend: only the upstairs panel sends comfort.csv (it talks to the gateway directly)");
+    return false;
+  }
+  st.ffails = 0;
+  st.fdue = true;
+  st.fat = p_.mono_ms();
+  const char *now_word = (st.shot_phase != kShotIdle || st.shot_want) ? "a screen picture goes first, then this"
+                         : st.ftx.active() ? "a copy is on its way now; another follows it"
+                         : comfort_send_blocked() ? "the voice link is busy, it goes when free"
+                         : !(vgw_heard_ && st.vgw_mulaw) ? "waiting: the gateway has not said it takes mu-law"
+                                                         : "sending now";
+  snprintf(out, n, "comfortsend: %s; %lu sent, %lu failed since start-up (see the log for each)", now_word,
+           (unsigned long)st.fsent, (unsigned long)st.ffailed);
+  return true;
+}
+
+Controller::ComfortSendInfo Controller::comfort_send_info() const {
+  const Store &st = *store_;
+  ComfortSendInfo i;
+  i.due = st.fdue;
+  i.at = st.fat;
+  i.sending = st.ftx.active() && st.fkind == kFileComfort;
+  i.xfer = st.fxfer;
+  i.fails = st.ffails;
+  i.sent = st.fsent;
+  i.failed = st.ffailed;
+  return i;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The upstairs screen picture for the phone (Mike, 2026-12-15; core/screen_shot.h). The Pi asks with a
+// DISMISS in the reserved id block. This panel draws its main screen off-screen (Platform::screen_rows),
+// a band at a time, packs each row (TQ65) into a part of up to 60,435 bytes in the comfort sender's
+// VoiceRec, and sends the parts one after another as file uploads. Nothing here wakes or lights the
+// panel. The memory (about 89 KB at the largest) is taken when a job starts and freed when it ends.
+
+namespace {
+// Tried in order: a smaller VoiceRec only means more parts, a smaller band only more screen_rows calls.
+const uint8_t kShotRecChunks[] = {255, 128, 64};
+const uint8_t kShotBandRows[] = {16, 8};
+}  // namespace
+
+void Controller::shot_take(uint16_t id, uint32_t now) {
+  Store &st = *store_;
+  // The C6 sends a request again when its GOT was lost: the same R within a minute starts nothing.
+  if (st.shot_last_any && st.shot_last_id == id && ms_diff(now, st.shot_last_at) < (int32_t)kShotRepeatMs) return;
+  st.shot_last_any = true;
+  st.shot_last_id = id;
+  st.shot_last_at = now;
+  const bool running = st.shot_phase != kShotIdle;
+  const bool replaced = st.shot_want;
+  const uint16_t old = st.shot_want_id;
+  st.shot_want = true;  // only the latest waits
+  st.shot_want_id = id;
+  if (!running) st.shot_wait_from = now;  // else from when the running one ends (shot_end)
+  st.shot_wait_logged = false;
+  char line[96];
+  if (replaced)
+    snprintf(line, sizeof(line), "screen shot %u: asked (in place of %u, still waiting)", (unsigned)id, (unsigned)old);
+  else
+    snprintf(line, sizeof(line), "screen shot %u: asked%s", (unsigned)id, running ? ", after the one under way" : "");
+  p_.log(line);
+}
+
+void Controller::tick_shot(uint32_t now) {
+  Store &st = *store_;
+  char line[120];
+  if (settings_.floor != Floor::Upstairs) {  // only upstairs takes pictures (apply_settings ends them)
+    st.shot_want = false;
+    if (st.shot_phase != kShotIdle) shot_stop("the floor changed", now);
+    st.sauto_on = false;
+    return;
+  }
+  // A recording, a SAY or phone push, a relayed recording or an update starting has the link now.
+  if (st.shot_phase != kShotIdle && comfort_send_blocked()) {
+    shot_stop((vjob_ || vrec_) ? "a voice recording"
+              : (vsay_id_ || vout_.used() > 0) ? "a message or a phone push"
+              : (both_wait_ || update_wait_) ? "an update starting"
+                                             : "a relayed recording",
+              now);
+  }
+  if (st.shot_phase == kShotIdle && st.shot_want) {
+    const bool busy = st.ftx.active() || st.frec != nullptr || comfort_send_blocked();
+    const bool mulaw = vgw_heard_ && st.vgw_mulaw;
+    if (busy || !mulaw) {
+      const char *why = busy ? "the voice link is busy" : "the gateway has not said it takes mu-law";
+      if (ms_diff(now, st.shot_wait_from) >= (int32_t)kShotWaitMaxMs) {
+        snprintf(line, sizeof(line), "screen shot %u: given up after %lu s waiting (%s)", (unsigned)st.shot_want_id,
+                 (unsigned long)(kShotWaitMaxMs / 1000), why);
+        p_.log(line);
+        st.shot_want = false;
+        st.shot_failed++;
+      } else if (!st.shot_wait_logged) {
+        snprintf(line, sizeof(line), "screen shot %u: waiting, %s", (unsigned)st.shot_want_id, why);
+        p_.log(line);
+        st.shot_wait_logged = true;
+      }
+      return;
+    }
+    st.shot_want = false;
+    // A requested picture drawn at or after an automatic one's due time shows that change too: the
+    // automatic one is dropped (Mike, 2026-12-16; the Pi takes every complete picture as the latest).
+    if (st.sauto_on && ms_reached(now, st.sauto_due)) {
+      snprintf(line, sizeof(line), "screen shot %u: asked for, it stands in for the automatic picture",
+               (unsigned)st.shot_want_id);
+      p_.log(line);
+      st.sauto_on = false;
+    }
+    shot_begin(st.shot_want_id, false, false, now);
+  }
+  if (st.shot_phase == kShotIdle && !st.shot_want && st.sauto_on) shot_auto_tick(now);
+  if (st.shot_phase == kShotDraw) {
+    shot_draw(now);
+    return;
+  }
+  if (st.shot_phase != kShotSend && st.shot_phase != kShotSendErr) return;
+  FileTx &f = st.ftx;
+  if (!f.ended()) return;  // tick_comfort_send ticks it
+  const bool done = f.phase() == FileTxPhase::Done;
+  const unsigned x = f.xfer();
+  const VoiceErr err = f.err();
+  const unsigned long resends = (unsigned long)f.stats().resends;
+  const unsigned long ms = (unsigned long)ms_diff(now, st.shot_part_at);
+  const unsigned long len = st.frec ? (unsigned long)st.frec->n_samples.load(std::memory_order_acquire) : 0;
+  f.reset();
+  if (!done) {  // the Pi asks again once, with a new R
+    if (st.shot_phase == kShotSendErr)
+      snprintf(line, sizeof(line), "screen shot %u: the err part \"%s\" failed (%s), x=%u", (unsigned)st.shot_id,
+               st.shot_err ? st.shot_err : "", voice_err_word(err), x);
+    else
+      snprintf(line, sizeof(line), "screen shot %u: part %u failed (%s), x=%u, after %lu ms", (unsigned)st.shot_id,
+               (unsigned)st.shot_k, voice_err_word(err), x, ms);
+    p_.log(line);
+    st.shot_failed++;
+    shot_end(now);
+    return;
+  }
+  if (st.shot_phase == kShotSendErr) {
+    snprintf(line, sizeof(line), "screen shot %u: err \"%s\" sent in %lu ms, x=%u", (unsigned)st.shot_id,
+             st.shot_err ? st.shot_err : "", ms, x);
+    p_.log(line);
+    st.shot_failed++;
+    shot_end(now);
+    return;
+  }
+  st.shot_bytes += len;
+  snprintf(line, sizeof(line), "screen shot %u: part %u sent in %lu ms, %lu resends", (unsigned)st.shot_id,
+           (unsigned)st.shot_k, ms, resends);
+  p_.log(line);
+  if (st.shot_y >= kShotH) {
+    st.shot_done++;
+    st.shot_ok = true;
+    snprintf(line, sizeof(line), "screen shot %u: sent whole, %u parts, %lu bytes in %lu ms", (unsigned)st.shot_id,
+             (unsigned)st.shot_k, (unsigned long)st.shot_bytes, (unsigned long)ms_diff(now, st.shot_start));
+    p_.log(line);
+    shot_end(now);
+    return;
+  }
+  shot_part_begin(now);
+}
+
+void Controller::shot_begin(uint16_t id, bool automatic, bool retry, uint32_t now) {
+  Store &st = *store_;
+  char line[120];
+  st.shot_id = id;
+  st.shot_auto = automatic;
+  st.shot_auto_retry = retry;
+  st.shot_ok = false;
+  st.shot_start = now;
+  st.shot_y = 0;
+  st.shot_k = 0;
+  st.shot_bytes = 0;
+  st.shot_err = nullptr;
+  for (uint8_t c : kShotRecChunks) {
+    const size_t bytes = voice_rec_bytes(c);
+    void *mem = p_.alloc_big(bytes);
+    VoiceRec *rec = voice_rec_init(mem, bytes, c);
+    if (!rec) {
+      if (mem) p_.free_big(mem);
+      continue;
+    }
+    uint16_t *band = nullptr;
+    uint8_t rows = 0;
+    for (uint8_t b : kShotBandRows) {
+      band = (uint16_t *)p_.alloc_big((size_t)kShotW * b * sizeof(uint16_t));
+      if (band) {
+        rows = b;
+        break;
+      }
+    }
+    uint16_t *prev = band ? (uint16_t *)p_.alloc_big((size_t)kShotW * sizeof(uint16_t)) : nullptr;
+    if (band && prev) {
+      st.frec = rec;
+      st.fkind = kFileShot;
+      st.shot_chunks = c;
+      st.shot_band = band;
+      st.shot_prev = prev;
+      st.shot_band_rows = rows;
+      break;
+    }
+    if (band) p_.free_big(band);
+    voice_rec_destroy(rec);
+    p_.free_big(mem);
+  }
+  if (!st.frec) {  // not even the smallest: the err part alone, in one chunk
+    const size_t bytes = voice_rec_bytes(1);
+    void *mem = p_.alloc_big(bytes);
+    VoiceRec *rec = voice_rec_init(mem, bytes, 1);
+    if (!rec) {
+      if (mem) p_.free_big(mem);
+      snprintf(line, sizeof(line), "screen shot %u: no memory, not even for the err part", (unsigned)st.shot_id);
+      p_.log(line);
+      st.shot_failed++;
+      if (st.shot_auto) {  // no job was made, so shot_end won't see it
+        st.shot_auto = false;
+        shot_auto_failed(retry, now);
+      }
+      return;
+    }
+    st.frec = rec;
+    st.fkind = kFileShot;
+    st.shot_chunks = 1;
+    st.shot_phase = kShotDraw;  // a job from here: shot_end frees it
+    snprintf(line, sizeof(line), "screen shot %u: no memory for the picture (%lu bytes at least)", (unsigned)st.shot_id,
+             (unsigned long)(voice_rec_bytes(kShotRecChunks[sizeof(kShotRecChunks) - 1]) +
+                             (size_t)kShotW * (kShotBandRows[sizeof(kShotBandRows) - 1] + 1) * sizeof(uint16_t)));
+    p_.log(line);
+    shot_send_err("nomem", now);
+    return;
+  }
+  st.shot_phase = kShotDraw;
+  snprintf(line, sizeof(line), "screen shot %u: started, parts of up to %lu bytes, bands of %u rows", (unsigned)st.shot_id,
+           (unsigned long)file_rec_area_cap(st.frec), (unsigned)st.shot_band_rows);
+  p_.log(line);
+  shot_part_begin(now);
+}
+
+bool Controller::shot_rec_reset() {
+  Store &st = *store_;
+  if (!st.frec) return false;
+  void *mem = st.frec;
+  voice_rec_destroy(st.frec);
+  st.frec = voice_rec_init(mem, voice_rec_bytes(st.shot_chunks), st.shot_chunks);  // the same block, cleared
+  return st.frec != nullptr;
+}
+
+void Controller::shot_part_begin(uint32_t now) {
+  Store &st = *store_;
+  if (st.shot_k >= kShotMaxParts) {  // more than 24 parts would be needed
+    char line[80];
+    snprintf(line, sizeof(line), "screen shot %u: more than %d parts needed", (unsigned)st.shot_id, kShotMaxParts);
+    p_.log(line);
+    shot_send_err("toomany", now);
+    return;
+  }
+  if (!shot_rec_reset()) {  // never expected: the same block, cleared again
+    st.shot_failed++;
+    shot_end(now);
+    return;
+  }
+  st.shot_k++;
+  uint8_t *area = file_rec_area(st.frec);
+  const size_t cap = file_rec_area_cap(st.frec);
+  st.shot_enc.begin(area + kShotLineMax + kShotPartHead, cap - kShotLineMax - kShotPartHead, (uint16_t)kShotW,
+                    st.shot_prev);
+  st.shot_y0 = st.shot_y;
+  st.shot_flags = 0;
+  st.shot_full = false;
+  st.shot_zero = false;
+  st.shot_phase = kShotDraw;
+  st.shot_part_at = now;  // the drawing starts
+}
+
+// Platform::screen_rows hands the rows here, in order: each goes to the encoder while it has room.
+bool Controller::shot_row(void *ctx, int y, const uint16_t *px) {
+  Store &st = *static_cast<Controller *>(ctx)->store_;
+  if (st.shot_phase != kShotDraw || st.shot_full || !px || y != (int)st.shot_y || y >= kShotH) return false;
+  if (!st.shot_enc.room()) {  // the part is full: this row starts the next one
+    st.shot_full = true;
+    return false;
+  }
+  st.shot_enc.feed_row(px);
+  st.shot_y++;
+  return true;
+}
+
+void Controller::shot_draw(uint32_t now) {
+  Store &st = *store_;
+  char line[96];
+  for (int call = 0; call < kShotBandsPerTick; call++) {
+    const int left = kShotH - (int)st.shot_y;
+    const int n = left < (int)st.shot_band_rows ? left : (int)st.shot_band_rows;
+    const uint16_t before = st.shot_y;
+    uint8_t fl = 0;
+    const int r = p_.screen_rows(st.shot_y, n, st.shot_band, st.shot_band_rows, &Controller::shot_row, this, fl);
+    if (r < 0) {
+      snprintf(line, sizeof(line), "screen shot %u: the screen could not be drawn", (unsigned)st.shot_id);
+      p_.log(line);
+      if (st.shot_auto) {  // no screen at all: automatic pictures stop for good (nobody is waiting)
+        st.sauto_off = true;
+        st.sauto_on = false;
+        st.shot_auto = false;
+        st.shot_failed++;
+        shot_end(now);
+        return;
+      }
+      shot_send_err("render", now);
+      return;
+    }
+    if (r > 0) st.shot_flags |= (uint8_t)(fl & (kShotSheet | kShotSaver));  // before a part can be sent
+    if (st.shot_full) {  // the band's first row did not fit (whatever count came back): the part is done
+      shot_part_send(now);
+      return;
+    }
+    if (r == 0) {  // not now (a reveal running): next tick, for kShotZeroMaxMs at most
+      if (!st.shot_zero) {
+        st.shot_zero = true;
+        st.shot_zero_at = now;
+      } else if (ms_diff(now, st.shot_zero_at) >= (int32_t)kShotZeroMaxMs) {
+        snprintf(line, sizeof(line), "screen shot %u: the screen was not free to draw for %lu s", (unsigned)st.shot_id,
+                 (unsigned long)(kShotZeroMaxMs / 1000));
+        p_.log(line);
+        shot_send_err("render", now);
+      }
+      return;
+    }
+    st.shot_zero = false;
+    if (st.shot_y < kShotH && !st.shot_enc.room()) st.shot_full = true;  // no band drawn just to find that out
+    if (st.shot_full || st.shot_y >= kShotH) {
+      shot_part_send(now);
+      return;
+    }
+    if (st.shot_y == before) {  // rows said drawn, none came: never loop on it
+      snprintf(line, sizeof(line), "screen shot %u: no rows came from the screen", (unsigned)st.shot_id);
+      p_.log(line);
+      shot_send_err("render", now);
+      return;
+    }
+  }
+}
+
+void Controller::shot_part_send(uint32_t now) {
+  Store &st = *store_;
+  char line[120];
+  const unsigned rows = (unsigned)(st.shot_y - st.shot_y0);
+  if (st.shot_y >= kShotH) st.shot_flags |= kShotLast;
+  ShotPart p;
+  p.w = (uint16_t)kShotW;
+  p.h = (uint16_t)kShotH;
+  p.y0 = st.shot_y0;
+  p.rows = (uint16_t)rows;
+  p.id = st.shot_id;
+  p.k = st.shot_k;
+  p.flags = (uint8_t)(st.shot_flags | (st.shot_auto ? kShotAuto : 0));  // nobody asked (Mike, 2026-12-16)
+  const size_t len = rows ? shot_payload_finish(file_rec_area(st.frec), file_rec_area_cap(st.frec), p, st.shot_enc.used()) : 0;
+  const int used = len ? file_rec_spread(st.frec, len) : 0;
+  if (!used) {
+    snprintf(line, sizeof(line), "screen shot %u: part %u could not be packed (%u rows)", (unsigned)st.shot_id,
+             (unsigned)st.shot_k, rows);
+    p_.log(line);
+    shot_send_err("render", now);
+    return;
+  }
+  const unsigned long drawn = (unsigned long)ms_diff(now, st.shot_part_at);
+  st.shot_phase = kShotSend;
+  shot_upload(used, len, now);
+  snprintf(line, sizeof(line), "screen shot %u: part %u, rows %u-%u, %lu bytes, x=%u (drawn in %lu ms)%s%s",
+           (unsigned)st.shot_id, (unsigned)st.shot_k, (unsigned)st.shot_y0, (unsigned)(st.shot_y - 1), (unsigned long)len,
+           (unsigned)st.fxfer, drawn, (st.shot_flags & kShotSheet) ? ", a sheet left out" : "",
+           (st.shot_flags & kShotSaver) ? ", screensaver on" : "");
+  p_.log(line);
+}
+
+void Controller::shot_send_err(const char *word, uint32_t now) {
+  Store &st = *store_;
+  char line[96];
+  if (st.shot_auto) {  // nobody waits for an automatic picture: no err part, just the one try more
+    snprintf(line, sizeof(line), "screen shot %u: automatic picture not made (%s)", (unsigned)st.shot_id, word);
+    p_.log(line);
+    st.shot_failed++;
+    shot_end(now);
+    return;
+  }
+  st.shot_err = word;
+  const size_t len = shot_rec_reset() ? shot_err_payload(file_rec_area(st.frec), file_rec_area_cap(st.frec), st.shot_id, word) : 0;
+  const int used = len ? file_rec_spread(st.frec, len) : 0;
+  if (!used) {
+    snprintf(line, sizeof(line), "screen shot %u: the err part \"%s\" could not be made", (unsigned)st.shot_id, word);
+    p_.log(line);
+    st.shot_failed++;
+    shot_end(now);
+    return;
+  }
+  st.shot_phase = kShotSendErr;
+  shot_upload(used, len, now);
+  snprintf(line, sizeof(line), "screen shot %u: sending err \"%s\", x=%u", (unsigned)st.shot_id, word, (unsigned)st.fxfer);
+  p_.log(line);
+}
+
+// As comfort_send_start: a mu-law Dictation upload straight to the gateway, the next file xfer.
+void Controller::shot_upload(int chunks, size_t len, uint32_t now) {
+  Store &st = *store_;
+  VoiceRec *rec = st.frec;
+  st.fxfer = file_xfer_after(st.fxfer);
+  rec->xfer = st.fxfer;
+  rec->floor = (uint8_t)settings_.floor;
+  rec->sender = me();
+  rec->to = kSenderGateway;  // upstairs always talks to the gateway directly
+  rec->codec = (uint8_t)VoiceCodec::Mulaw;
+  rec->chunk_samples = kVoiceChunkSamplesMulaw;
+  rec->max_chunks = (uint8_t)chunks;
+  rec->n_samples.store((uint16_t)len, std::memory_order_release);
+  rec->press_ms = now;
+  st.shot_part_at = now;
+  st.ftx.start(rec, now, vlink_);
+}
+
+void Controller::shot_stop(const char *why, uint32_t now) {
+  Store &st = *store_;
+  if (st.shot_phase == kShotIdle) return;
+  if (st.fkind == kFileShot) {
+    st.ftx.cancel(VoiceAbort::User, now, vlink_);  // nothing if no part is on its way
+    st.ftx.reset();
+  }
+  char line[96];
+  snprintf(line, sizeof(line), "screen shot %u: stopped for %s (part %u)", (unsigned)st.shot_id, why, (unsigned)st.shot_k);
+  p_.log(line);
+  st.shot_failed++;
+  shot_end(now);
+}
+
+void Controller::shot_end(uint32_t now) {
+  Store &st = *store_;
+  if (st.shot_band) p_.free_big(st.shot_band);
+  if (st.shot_prev) p_.free_big(st.shot_prev);
+  st.shot_band = st.shot_prev = nullptr;
+  if (st.fkind == kFileShot) {
+    if (st.frec) {
+      voice_rec_destroy(st.frec);
+      p_.free_big(st.frec);
+      st.frec = nullptr;
+    }
+    st.fkind = kFileNone;
+  }
+  st.shot_phase = kShotIdle;
+  st.shot_err = nullptr;
+  if (st.shot_auto) {  // an automatic picture: sent whole, or one try more
+    st.shot_auto = false;
+    if (st.shot_ok) st.sauto_done++;
+    else shot_auto_failed(st.shot_auto_retry, now);
+  }
+  st.shot_ok = false;
+  if (st.shot_want) {  // the next one's wait starts now
+    st.shot_wait_from = now;
+    st.shot_wait_logged = false;
+  }
+}
+
+bool Controller::shot_now(char *out, size_t n) {
+  Store &st = *store_;
+  if (settings_.floor != Floor::Upstairs) {
+    snprintf(out, n, "shotsend: only the upstairs panel sends its screen (it talks to the gateway directly)");
+    return false;
+  }
+  uint16_t id = 0;
+  while (!id || (st.shot_last_any && id == st.shot_last_id)) id = (uint16_t)p_.random32();
+  const bool running = st.shot_phase != kShotIdle;
+  const bool busy = st.ftx.active() || st.frec != nullptr || comfort_send_blocked();
+  const bool mulaw = vgw_heard_ && st.vgw_mulaw;
+  shot_take(id, p_.mono_ms());
+  snprintf(out, n, "shotsend: picture %u %s; %lu sent whole, %lu not, since start-up (see the log for each part)",
+           (unsigned)id,
+           running ? "follows the one under way"
+           : busy  ? "waits for the voice link (45 s at most)"
+           : !mulaw ? "waits: the gateway has not said it takes mu-law (45 s at most)"
+                    : "starts now",
+           (unsigned long)st.shot_done, (unsigned long)st.shot_failed);
+  return true;
+}
+
+Controller::ShotInfo Controller::shot_info() const {
+  const Store &st = *store_;
+  ShotInfo i;
+  i.running = st.shot_phase != kShotIdle;
+  i.waiting = st.shot_want;
+  i.id = st.shot_id;
+  i.part = st.shot_k;
+  i.jobs = st.shot_done;
+  i.failed = st.shot_failed;
+  i.auto_due = st.sauto_on;
+  i.autos = st.sauto_count;
+  i.autos_ok = st.sauto_done;
+  return i;
+}
+
+// ---- Automatic pictures (Mike, 2026-12-16) ----
+// The Pi keeps the newest complete picture as the upstairs screen "as of" its time, so a change
+// downstairs sends one without anyone asking. Changes close together make one picture.
+void Controller::shot_auto_change(bool first, uint32_t now) {
+  Store &st = *store_;
+  if (settings_.floor != Floor::Upstairs || st.sauto_off) return;
+  if (st.sauto_on && !st.sauto_retry) {  // one waits already: later, but never past the run's cap
+    const uint32_t due = now + kShotAutoSettleMs;
+    const uint32_t cap = st.sauto_first + kShotAutoMergeMaxMs;
+    st.sauto_due = ms_diff(due, cap) > 0 ? cap : due;
+    // The cap stops changes pushing it on forever, but the newest change still gets time to be drawn.
+    // A run held past its cap (the link busy, the gap) would otherwise draw the old tile at once.
+    if (ms_diff(st.sauto_due, now) < (int32_t)kShotAutoMinSettleMs) st.sauto_due = now + kShotAutoMinSettleMs;
+    st.sauto_boot = false;
+    return;
+  }
+  st.sauto_on = true;  // a new run (a waiting second try becomes this change's picture)
+  st.sauto_retry = false;
+  st.sauto_boot = first;
+  st.sauto_first = now;
+  st.sauto_due = now + kShotAutoSettleMs;
+  st.sauto_ready = false;
+  st.sauto_wait_logged = false;
+  st.sauto_cap_logged = false;
+}
+
+void Controller::shot_auto_tick(uint32_t now) {
+  Store &st = *store_;
+  char line[120];
+  if (!ms_reached(now, st.sauto_due)) return;
+  // Elapsed times as unsigned: a start more than 24.8 days old must read as long ago, not as negative.
+  if (st.sauto_any && (uint32_t)(now - st.sauto_last_start) < kShotAutoGapMs) return;  // when the gap ends
+  if (st.sauto_n >= kShotAutoPerHour && (uint32_t)(now - st.sauto_starts[st.sauto_i]) < 3600000u) {
+    if (!st.sauto_cap_logged) {
+      snprintf(line, sizeof(line), "screen shot: %d automatic pictures in the last hour, the next one waits",
+               kShotAutoPerHour);
+      p_.log(line);
+      st.sauto_cap_logged = true;
+    }
+    return;
+  }
+  if (!st.sauto_ready) {
+    st.sauto_ready = true;
+    st.sauto_wait_from = now;
+    st.sauto_wait_logged = false;
+  }
+  // After a restart the gateway's hello can take a while: the wait counts from when it's heard.
+  if (!vgw_heard_) st.sauto_wait_from = now;
+  const bool busy = st.ftx.active() || st.frec != nullptr || comfort_send_blocked();
+  const bool mulaw = vgw_heard_ && st.vgw_mulaw;
+  if (busy || !mulaw) {
+    const char *why = busy ? "the voice link is busy" : "the gateway has not said it takes mu-law";
+    if (ms_diff(now, st.sauto_wait_from) >= (int32_t)kShotAutoWaitMaxMs) {
+      snprintf(line, sizeof(line), "screen shot: automatic picture given up after %lu s waiting (%s)",
+               (unsigned long)(kShotAutoWaitMaxMs / 1000), why);
+      p_.log(line);
+      st.shot_failed++;
+      st.sauto_on = false;
+      shot_auto_failed(st.sauto_retry, now);
+    } else if (!st.sauto_wait_logged) {
+      snprintf(line, sizeof(line), "screen shot: automatic picture waiting, %s", why);
+      p_.log(line);
+      st.sauto_wait_logged = true;
+    }
+    return;
+  }
+  // A new R: never the Pi's last request's, never the last automatic one's.
+  uint16_t id = 0;
+  while (!id || (st.shot_last_any && id == st.shot_last_id) || (st.sauto_any && id == st.sauto_last_id))
+    id = (uint16_t)p_.random32();
+  st.sauto_any = true;
+  st.sauto_last_start = now;
+  st.sauto_last_id = id;
+  st.sauto_starts[st.sauto_i] = now;
+  st.sauto_i = (uint8_t)((st.sauto_i + 1) % kShotAutoPerHour);
+  if (st.sauto_n < kShotAutoPerHour) st.sauto_n++;
+  st.sauto_count++;
+  const bool retry = st.sauto_retry;
+  snprintf(line, sizeof(line), "screen shot %u: automatic (%s)", (unsigned)id,
+           retry ? "trying again" : st.sauto_boot ? "first downstairs status since start-up"
+                                                  : "downstairs status changed");
+  p_.log(line);
+  st.sauto_on = false;
+  shot_begin(id, true, retry, now);
+}
+
+void Controller::shot_auto_failed(bool retry, uint32_t now) {
+  Store &st = *store_;
+  if (settings_.floor != Floor::Upstairs) return;
+  if (st.sauto_on) return;  // a newer change waits already: its picture covers this one
+  if (retry) {
+    p_.log("screen shot: automatic picture not tried again until the next change");
+    return;
+  }
+  st.sauto_on = true;
+  st.sauto_retry = true;
+  st.sauto_boot = false;
+  st.sauto_first = now;
+  st.sauto_due = now + kShotAutoRetryMs;
+  st.sauto_ready = false;
+  st.sauto_wait_logged = false;
+  st.sauto_cap_logged = false;
+  char line[80];
+  snprintf(line, sizeof(line), "screen shot: automatic picture tried again in %lu s",
+           (unsigned long)(kShotAutoRetryMs / 1000));
+  p_.log(line);
 }
 
 void Controller::fill_voice_view(VoiceView &vv, const WallTime &w) {

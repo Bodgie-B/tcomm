@@ -21,12 +21,15 @@
 #include "core/spare_loan.h"
 #include "core/synth.h"
 #include "core/zambretti.h"
+#include "core/file_send.h"
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -4814,6 +4817,39 @@ static void test_notice_mask_and_queue() {
   }
 }
 
+static void test_tap_light() {
+  // The kitchen light's button (Mike, 2026-12-27): a NOTICE of the status kind with its own text,
+  // sent even with that kind off, one id a tap; upstairs only.
+  Pair p;
+  notice_start(p, 0);
+  p.a.tap_light();
+  p.run(500);
+  const Msg *m = last_notice(p, NoticeKind::Status);
+  CHECK(notices_of(p, NoticeKind::Status) == 1 && m && m->u.notice.floor == 0 && m->u.notice.value > 0);
+  CHECK(m && std::string(m->u.notice.text, m->u.notice.text_len) == "KITCHEN LIGHT");
+  const int first = m ? m->u.notice.value : 0;
+  p.a.tap_light();  // half a second later: a double tap, ignored
+  p.run(500);
+  CHECK(notices_of(p, NoticeKind::Status) == 1);
+  p.a.tap_light();
+  p.run(500);
+  m = last_notice(p, NoticeKind::Status);
+  CHECK(notices_of(p, NoticeKind::Status) == 2 && m && m->u.notice.value == first % 0x7FFF + 1);
+  p.b.tap_light();
+  p.run(500);
+  CHECK(notices_of(p, NoticeKind::Status) == 2);
+  p.run(20000);
+  CHECK(!p.a.view().toast[0]);  // answered: nothing to say
+  p.gw_acks = false;
+  p.a.tap_light();
+  bool told = false;
+  for (int i = 0; i < 40 && !told; i++) {
+    p.run(500);
+    told = strstr(p.a.view().toast, "kitchen light") != nullptr;
+  }
+  CHECK(told && !p.a.peer_no_signal());
+}
+
 static void test_notice_no_gateway() {
   // Nobody answers: the notice is tried the usual five times, then dropped. Never No signal, and
   // panel-to-panel traffic is not held back (status changes right behind it get through).
@@ -7057,6 +7093,1725 @@ static void test_phone_mail() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// comfort.csv to the Pi over the voice link (Mike, 2026-12-10; core/file_send.h)
+
+// A file in memory for the payload builder.
+struct MemSource : FileSource {
+  std::string d;
+  size_t read_at(size_t off, uint8_t *out, size_t n) override {
+    if (off >= d.size()) return 0;
+    size_t k = std::min(n, d.size() - off);
+    memcpy(out, d.data() + off, k);
+    return k;
+  }
+};
+
+// A made-up comfort.csv of `lines` answers (never the real household's), as the panel writes it.
+static std::string fake_comfort_csv(int lines, uint32_t seed = 1) {
+  std::string s = kComfortCsvHeader;
+  for (int i = 1; i <= lines; i++) {
+    ComfortAnswer a = make_answer();
+    seed = seed * 1103515245u + 12345u;
+    a.n = (uint32_t)i;
+    a.utc += (uint32_t)i * 3517u;
+    a.feel = (uint8_t)((seed >> 16) % 5);
+    a.in_t = (int16_t)(640 + (seed >> 8) % 80);
+    a.in_h = (uint16_t)(300 + (seed >> 4) % 300);
+    if (i % 7 == 0) a.removed = a.utc + 60;
+    s += csv(a);
+  }
+  return s;
+}
+
+// Parses "TCFILE1 <name> <len> <crc>\n" + body, as the Pi does. False if anything is off.
+static bool parse_file_payload(const std::string &p, std::string &name, std::string &body) {
+  size_t nl = p.find('\n');
+  if (nl == std::string::npos) return false;
+  char nm[40] = "", hex[16] = "";
+  unsigned long len = 0;
+  if (sscanf(p.substr(0, nl).c_str(), "TCFILE1 %39s %lu %15s", nm, &len, hex) != 3 || strlen(hex) != 8) return false;
+  for (const char *h = hex; *h; h++)
+    if (!isxdigit((unsigned char)*h) || isupper((unsigned char)*h)) return false;
+  body = p.substr(nl + 1);
+  name = nm;
+  if (body.size() != len) return false;
+  return crc32_ieee((const uint8_t *)body.data(), body.size()) == (uint32_t)strtoul(hex, nullptr, 16);
+}
+
+static void test_file_payload() {
+  // The CRC is zlib's.
+  CHECK(crc32_ieee((const uint8_t *)"123456789", 9) == 0xCBF43926u);
+  CHECK(crc32_ieee(nullptr, 0) == 0u);
+  CHECK(crc32_ieee((const uint8_t *)"6789", 4, crc32_ieee((const uint8_t *)"12345", 5)) == 0xCBF43926u);
+  // The header line.
+  char h[80];
+  CHECK(file_header(h, sizeof(h), "comfort.csv", 1234, 0x00ab01cdu) == strlen("TCFILE1 comfort.csv 1234 00ab01cd\n"));
+  CHECK_STR(h, "TCFILE1 comfort.csv 1234 00ab01cd\n");
+  CHECK(file_header(h, sizeof(h), "two words", 1, 0) == 0);
+  CHECK(file_header(h, sizeof(h), "", 1, 0) == 0);
+  CHECK(file_header(h, 10, "comfort.csv", 1, 0) == 0);
+
+  // A small file goes whole: header, then exactly the file's bytes.
+  {
+    MemSource src;
+    src.d = fake_comfort_csv(33);
+    std::vector<uint8_t> out(kFilePayloadMax);
+    FilePayload p;
+    CHECK(file_payload_build("comfort.csv", src.d.size(), src, out.data(), out.size(), p));
+    std::string pay((const char *)out.data(), p.len), name, body;
+    CHECK(parse_file_payload(pay, name, body));
+    CHECK_STR(name, "comfort.csv");
+    CHECK(body == src.d);
+    CHECK(!p.trimmed && p.file_len == src.d.size() && p.lines == 34);
+    char want[80];
+    snprintf(want, sizeof(want), "TCFILE1 comfort.csv %u %08x\n", (unsigned)src.d.size(),
+             (unsigned)crc32_ieee((const uint8_t *)src.d.data(), src.d.size()));
+    CHECK(pay.compare(0, strlen(want), want) == 0);
+    CHECK(file_payload_bound("comfort.csv", src.d.size()) == p.len);
+  }
+
+  // Too big: the header row and the newest whole lines that fit, for every cut point (small caps, so
+  // the cut lands at a line start, just after one, and mid-line).
+  {
+    MemSource src;
+    src.d = fake_comfort_csv(12, 7);
+    const size_t hrow = strlen(kComfortCsvHeader);
+    int at_start = 0;
+    for (size_t cap = hrow + 60; cap < src.d.size() + 40; cap++) {
+      std::vector<uint8_t> out(cap + 8, 0xEE);
+      FilePayload p;
+      bool ok = file_payload_build("comfort.csv", src.d.size(), src, out.data(), cap, p);
+      CHECK(ok);
+      if (!ok) continue;
+      CHECK(p.len <= cap && out[cap] == 0xEE);  // never past cap
+      std::string pay((const char *)out.data(), p.len), name, body;
+      CHECK(parse_file_payload(pay, name, body));
+      char hdr[80];
+      if (file_header(hdr, sizeof(hdr), "comfort.csv", src.d.size(), 0) + src.d.size() <= cap) {
+        CHECK(!p.trimmed && body == src.d);
+        continue;
+      }
+      CHECK(p.trimmed);
+      CHECK(body.compare(0, hrow, kComfortCsvHeader) == 0);
+      std::string lines = body.substr(hrow);
+      // Whole lines, the file's newest: the file ends with them and a line starts where they do.
+      CHECK(lines.size() <= src.d.size() - hrow);
+      CHECK(src.d.compare(src.d.size() - lines.size(), lines.size(), lines) == 0);
+      size_t from = src.d.size() - lines.size();
+      CHECK(src.d[from - 1] == '\n');
+      // And as many as fit: one more line would not.
+      size_t prev = src.d.rfind('\n', from - 2);
+      size_t one_more = from - (prev + 1);
+      if (prev + 1 >= hrow) {
+        // Judged with the header for min(size, cap) bytes (file_send.cpp; exact at the real cap).
+        char h2[80];
+        size_t hl = file_header(h2, sizeof(h2), "comfort.csv", std::min(src.d.size(), cap), 0);
+        CHECK(hl + hrow + lines.size() + one_more > cap);
+        // The cut fell exactly at a line start at least once over these caps.
+        if (src.d.size() - (cap - hl - hrow) == from) at_start++;
+      }
+      CHECK(p.file_len == body.size() && p.len == pay.size());
+    }
+    CHECK(at_start > 0);
+    // A first line with no line end can't be cut.
+    MemSource bad;
+    bad.d = std::string(3000, 'x');
+    std::vector<uint8_t> out(600);
+    FilePayload p;
+    CHECK(!file_payload_build("comfort.csv", bad.d.size(), bad, out.data(), out.size(), p));
+    // A source that comes up short.
+    std::vector<uint8_t> big(kFilePayloadMax);
+    CHECK(!file_payload_build("comfort.csv", src.d.size() + 10, src, big.data(), big.size(), p));
+  }
+
+  // The real limit: a file far over 255 x 237 bytes sends 60,435 bytes or a little less.
+  {
+    MemSource src;
+    src.d = fake_comfort_csv(900, 3);
+    CHECK(src.d.size() > kFilePayloadMax);
+    std::vector<uint8_t> out(kFilePayloadMax);
+    FilePayload p;
+    CHECK(file_payload_build("comfort.csv", src.d.size(), src, out.data(), out.size(), p));
+    CHECK(p.trimmed && p.len <= kFilePayloadMax && p.len > kFilePayloadMax - 200);
+    std::string pay((const char *)out.data(), p.len), name, body;
+    CHECK(parse_file_payload(pay, name, body));
+    CHECK(body.compare(0, strlen(kComfortCsvHeader), kComfortCsvHeader) == 0);
+    CHECK(body.size() >= 2 && body.substr(body.size() - 2) == src.d.substr(src.d.size() - 2));
+    CHECK(file_payload_bound("comfort.csv", src.d.size()) == kFilePayloadMax);
+  }
+
+  // Into a VoiceRec and spread over its chunks, with no second buffer.
+  {
+    MemSource src;
+    src.d = fake_comfort_csv(60, 5);
+    size_t bound = file_payload_bound("comfort.csv", src.d.size());
+    int nch = file_chunks(bound);
+    std::vector<uint8_t> mem(voice_rec_bytes((uint8_t)nch));
+    VoiceRec *r = voice_rec_init(mem.data(), mem.size(), (uint8_t)nch);
+    CHECK(r != nullptr);
+    CHECK(file_rec_area_cap(r) >= bound);
+    FilePayload p;
+    CHECK(file_payload_build("comfort.csv", src.d.size(), src, file_rec_area(r), file_rec_area_cap(r), p));
+    std::string pay((const char *)file_rec_area(r), p.len);
+    CHECK(file_rec_spread(r, p.len) == nch);
+    std::string back;
+    for (int i = 0; i < nch; i++) {
+      CHECK(r->chunks[i].pred == 0 && r->chunks[i].step == 0);
+      CHECK(r->chunks[i].len == (i < nch - 1 ? kVoiceChunkBytes : p.len - (size_t)i * kVoiceChunkBytes));
+      back.append((const char *)r->chunks[i].data, r->chunks[i].len);
+    }
+    CHECK(back == pay);
+    CHECK(file_rec_spread(r, file_rec_area_cap(r) + 1) == 0);
+    CHECK(file_rec_spread(r, 0) == 0);
+    voice_rec_destroy(r);
+  }
+
+  // xfer numbers: recordings 1-199, files 200-255, each cycling in its own range from anywhere.
+  for (int start = 0; start < 256; start++) {
+    uint8_t v = (uint8_t)start, f = (uint8_t)start;
+    for (int k = 0; k < 600; k++) {
+      v = voice_xfer_after(v);
+      f = file_xfer_after(f);
+      if (v < 1 || v > 199 || f < 200) {
+        CHECK(false);
+        break;
+      }
+    }
+  }
+  CHECK(voice_xfer_after(199) == 1 && voice_xfer_after(1) == 2 && voice_xfer_after(0) == 1);
+  CHECK(file_xfer_after(255) == 200 && file_xfer_after(200) == 201 && file_xfer_after(7) == 200);
+  CHECK(!file_xfer(199) && file_xfer(200) && file_xfer(255));
+}
+
+// The panel's voice frames, and a log, with a fake C6 on the other end.
+class VoicePlatform : public FakePlatform {
+ public:
+  std::vector<Sent> vout;
+  bool radio_ok = true;
+  bool mic_ok = false;  // voice_rec_begin: a "microphone" that takes the clip and never records
+  std::vector<std::string> logs;
+  long live = 0;        // alloc_big blocks not yet freed
+  long max_live = -1;   // alloc_big refuses once this many are live (-1: never)
+  uint32_t relayed = 0;  // Platform::voice_relayed: frames relayed for the other panel
+  uint32_t voice_relayed() override { return relayed; }
+  bool radio_send_voice(uint8_t to, const uint8_t *d, size_t n) override {
+    if (!radio_ok) return false;
+    vout.push_back({to, std::vector<uint8_t>(d, d + n)});
+    return true;
+  }
+  bool voice_rec_begin(VoiceRec *) override { return mic_ok; }
+  void log(const char *l) override { logs.push_back(l); }
+  size_t max_bytes = 0;  // alloc_big refuses any one block larger than this (0: no limit)
+  void *alloc_big(size_t n) override {
+    if (max_live >= 0 && live >= max_live) return nullptr;
+    if (max_bytes && n > max_bytes) return nullptr;
+    live++;
+    return malloc(n);
+  }
+  // random32: these values first, in order (the message-id generators' skip of the picture block).
+  std::vector<uint32_t> forced;
+  uint32_t random32() override {
+    if (!forced.empty()) {
+      uint32_t v = forced.front();
+      forced.erase(forced.begin());
+      return v;
+    }
+    return FakePlatform::random32();
+  }
+  // The screen picture (Mike, 2026-12-15): screen_rows draws a synthetic 800 x 480 pattern into the band
+  // and hands the rows over in order, honouring false. screen_ret -1: can't; zero_left: answers 0 ("not
+  // now") this many more calls (-1: always). screen_flags: OR-ed into flags on every call.
+  int pattern = 0;          // shot_pat
+  int screen_ret = 1;
+  int zero_left = 0;
+  uint8_t screen_flags = 0;
+  int screen_calls = 0;
+  int screen_bad = 0;       // calls that broke the contract (n > band_rows, past row 480, ...)
+  int screen_max_rows = 0;  // the largest band asked for
+  int screen_rows(int y0, int n, uint16_t *band, int band_rows, bool (*row)(void *, int, const uint16_t *), void *ctx,
+                  uint8_t &flags) override;
+  void free_big(void *p) override {
+    if (p) live--;
+    free(p);
+  }
+  bool logged(const char *part) const {
+    for (const std::string &l : logs)
+      if (l.find(part) != std::string::npos) return true;
+    return false;
+  }
+};
+
+// The C6's side of one floor's session, simplified: an ACK for every frame, the bitmap as it stands.
+struct FakeC6 {
+  enum Mode { Ack, Silent, AbortBegin } mode = Ack;
+  int drop_data_pct = 0, drop_ack_pct = 0;
+  uint32_t rnd = 4242;
+  bool open = false, complete = false, end_seen = false;
+  uint8_t xfer = 0, purpose = 0, codec = 0, maxc = 0, n_chunks = 0, speech = 0;
+  uint16_t cs = 0, n_samples = 0;
+  std::map<int, std::vector<uint8_t>> got;
+  int begins = 0, datas = 0, ends = 0, aborts = 0, bad = 0, unpure = 0;
+  std::vector<uint8_t> begin_xfers;      // every BEGIN's xfer, resends included
+  std::vector<uint32_t> begin_at;        // and when (the panel's clock)
+  std::vector<VoiceMsg> replies;
+  std::string last_payload;              // the bytes of the last session completed
+  int completed = 0;
+  std::vector<std::string> payloads;     // every session completed, in order (the screen picture's parts)
+  std::vector<uint8_t> done_xfers;       // and their xfers
+  int overlaps = 0;                      // a BEGIN for a new xfer while one was open and not complete
+  bool chance(int pct) {
+    rnd = rnd * 1103515245u + 12345u;
+    return (int)((rnd >> 16) % 100) < pct;
+  }
+  uint8_t base() const {
+    int b = 0;
+    while (b < maxc && got.count(b)) b++;
+    return (uint8_t)b;
+  }
+  uint32_t bits() const {
+    uint32_t v = 0;
+    for (int k = 0; k < 32; k++)
+      if (got.count(base() + k)) v |= 1u << k;
+    return v;
+  }
+  void reply_ack(uint8_t x, uint8_t state) {
+    VoiceMsg a;
+    a.type = VType::Ack;
+    a.sender = kSenderGateway;
+    a.floor = 0;
+    a.u.ack.xfer = x;
+    a.u.ack.base = base();
+    a.u.ack.bits = bits();
+    a.u.ack.state = state;
+    if (!chance(drop_ack_pct)) replies.push_back(a);
+  }
+  void on(const std::vector<uint8_t> &f, uint32_t now) {
+    VoiceMsg m;
+    if (!voice_decode(f.data(), f.size(), m)) {
+      bad++;
+      return;
+    }
+    switch (m.type) {
+      case VType::Begin: {
+        begins++;
+        begin_xfers.push_back(m.u.begin.xfer);
+        begin_at.push_back(now);
+        if (mode == Silent) return;
+        if (mode == AbortBegin) {
+          VoiceMsg a;
+          a.type = VType::Abort;
+          a.sender = kSenderGateway;
+          a.u.abort.xfer = m.u.begin.xfer;
+          a.u.abort.reason = (uint8_t)VoiceAbort::NoPi;
+          replies.push_back(a);
+          return;
+        }
+        if (!(open && xfer == m.u.begin.xfer)) {
+          if (open && !complete) overlaps++;
+          open = true;
+          complete = end_seen = false;
+          got.clear();
+          xfer = m.u.begin.xfer;
+          purpose = m.u.begin.purpose;
+          codec = m.u.begin.codec;
+          cs = m.u.begin.chunk_samples;
+          maxc = m.u.begin.max_chunks;
+        }
+        reply_ack(xfer, complete ? 2 : 1);
+        return;
+      }
+      case VType::Data: {
+        datas++;
+        if (chance(drop_data_pct)) return;
+        if (!open || m.u.data.xfer != xfer || m.u.data.idx >= maxc) return;
+        if (m.u.data.pred != 0 || m.u.data.step != 0) unpure++;
+        got[m.u.data.idx].assign(m.u.data.data, m.u.data.data + m.u.data.len);
+        reply_ack(xfer, complete ? 2 : 1);
+        return;
+      }
+      case VType::End: {
+        ends++;
+        if (!open || m.u.end.xfer != xfer) {
+          reply_ack(m.u.end.xfer, 3);
+          return;
+        }
+        end_seen = true;
+        n_chunks = m.u.end.n_chunks;
+        n_samples = m.u.end.n_samples;
+        speech = m.u.end.speech;
+        bool all = true;
+        for (int i = 0; i < n_chunks; i++) all = all && got.count(i);
+        if (all && !complete) {
+          complete = true;
+          completed++;
+          last_payload.clear();
+          for (int i = 0; i < n_chunks; i++) last_payload.append(got[i].begin(), got[i].end());
+          payloads.push_back(last_payload);
+          done_xfers.push_back(xfer);
+        }
+        reply_ack(xfer, complete ? 2 : 1);
+        return;
+      }
+      case VType::Abort:
+        aborts++;
+        if (open && m.u.abort.xfer == xfer) open = false;
+        return;
+      default:
+        return;
+    }
+  }
+};
+
+struct FileRig {
+  VoicePlatform p;
+  Controller c{p};
+  FakeC6 gw;
+  Settings s;
+  bool hellos = true;
+  uint32_t hello_key = kVoiceHelloKeyMulaw;
+  uint32_t last_hello = 0;
+  explicit FileRig(Floor f = Floor::Upstairs) {
+    p.w = {true, 1792627200u, kClockManual};
+    s.floor = f;
+  }
+  void begin() {
+    c.begin(s, OwnState(), DogState());
+    hello();
+  }
+  void deliver_voice(const VoiceMsg &m0) {
+    VoiceMsg m = m0;
+    uint8_t buf[kMaxMsg];
+    size_t n = voice_encode(m, buf, sizeof(buf));
+    CHECK(n > 0);
+    if (n) c.on_radio(buf, n);
+  }
+  void hello() {
+    VoiceMsg m;
+    m.type = VType::Got;
+    m.sender = kSenderGateway;
+    m.floor = 0;
+    m.u.got.kind = (uint8_t)VType::Ping;
+    m.u.got.key = hello_key;
+    m.u.got.result = 0;
+    deliver_voice(m);
+    last_hello = p.mono;
+  }
+  void pump() {
+    for (int round = 0; round < 4; round++) {
+      std::vector<Sent> v;
+      v.swap(p.vout);
+      for (const Sent &f : v)
+        if (f.to == kSenderGateway) gw.on(f.bytes, p.mono);
+      std::vector<VoiceMsg> r;
+      r.swap(gw.replies);
+      for (const VoiceMsg &m : r) deliver_voice(m);
+    }
+    p.out.clear();  // the other panel isn't here
+  }
+  void run(uint32_t ms) {
+    for (uint32_t t = 0; t < ms; t += 20) {
+      p.mono += 20;
+      if (hellos && p.mono - last_hello >= kVoiceHelloEveryMs) hello();
+      c.tick();
+      pump();
+    }
+  }
+  // File BEGINs (xfer 200-255) the C6 has seen, resends included.
+  int file_begins() const {
+    int n = 0;
+    for (uint8_t x : gw.begin_xfers) n += file_xfer(x) ? 1 : 0;
+    return n;
+  }
+};
+
+static void test_comfort_send_upload() {
+  FileRig r;
+  const std::string file = fake_comfort_csv(70, 11);
+  r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+  r.begin();
+  const long live0 = r.p.live;
+  // Nothing in the first 3 minutes, then one copy.
+  r.run(Controller::kComfortSendBootMs - 2000);
+  CHECK(r.gw.begins == 0 && r.file_begins() == 0);
+  CHECK(r.c.comfort_send_info().due && !r.c.comfort_send_info().sending);
+  r.run(4000);
+  CHECK(r.file_begins() >= 1);
+  r.run(20000);
+  CHECK(r.gw.completed == 1);
+  CHECK(file_xfer(r.gw.xfer));
+  CHECK(r.gw.purpose == (uint8_t)VoicePurpose::Dictation);
+  CHECK(r.gw.codec == (uint8_t)VoiceCodec::Mulaw && r.gw.cs == kVoiceChunkSamplesMulaw);
+  CHECK(r.gw.unpure == 0 && r.gw.bad == 0);
+  std::string name, body;
+  CHECK(parse_file_payload(r.gw.last_payload, name, body));
+  CHECK_STR(name, "comfort.csv");
+  CHECK(body == file);
+  // END: the chunk count, the byte count and speech 1; every chunk full but the last.
+  CHECK(r.gw.n_samples == r.gw.last_payload.size());
+  CHECK(r.gw.n_chunks == (uint8_t)file_chunks(r.gw.last_payload.size()));
+  CHECK(r.gw.speech == 1);
+  for (int i = 0; i + 1 < r.gw.n_chunks; i++) CHECK(r.gw.got[i].size() == kVoiceChunkBytes);
+  CHECK(r.gw.maxc == r.gw.n_chunks);
+  // Done: logged with the byte count, the payload freed, nothing more sent, no ABORT.
+  Controller::ComfortSendInfo i = r.c.comfort_send_info();
+  CHECK(i.sent == 1 && i.failed == 0 && !i.sending && !i.due && i.fails == 0);
+  CHECK(r.p.logged("comfort send: x=") && r.p.logged(" sent, "));
+  CHECK(r.p.live == live0);
+  for (const std::string &l : r.p.logs) CHECK(l.find("JUST_RIGHT") == std::string::npos && l.find("TOO_") == std::string::npos);
+  CHECK(r.c.view().voice.ui == VoiceUi::Idle);  // never the recorder's business
+  const int begins = r.gw.begins;
+  r.run(30 * 60000);
+  CHECK(r.gw.begins == begins && r.gw.aborts == 0);
+
+  // A new answer copied here (COMFORT from downstairs): another copy a minute later, one for a burst.
+  Msg m;
+  m.type = MsgType::Comfort;
+  m.sender = kSenderDownstairs;
+  m.seq = 501;
+  ComfortAnswer a = make_answer();
+  a.n = 1;
+  m.u.comfort = a;
+  uint8_t buf[64];
+  r.c.on_radio(buf, encode(m, buf, sizeof(buf)));
+  CHECK(r.p.lines.size() == 1);
+  r.run(20000);
+  m.seq = 502;
+  m.u.comfort.n = 2;
+  r.c.on_radio(buf, encode(m, buf, sizeof(buf)));
+  CHECK(r.p.lines.size() == 2);
+  r.run(38000);
+  CHECK(r.gw.begins == begins);  // 58 s after the first: not yet
+  r.run(10000);
+  CHECK(r.gw.completed == 2 && r.c.comfort_send_info().sent == 2);
+  // A removal marked here (COMFORT_DEL) asks for one too.
+  Msg d;
+  d.type = MsgType::ComfortDel;
+  d.sender = kSenderDownstairs;
+  d.seq = 503;
+  d.u.comfort_del.n = 1;
+  d.u.comfort_del.removed = r.p.w.utc;
+  d.u.comfort_del.offset = -14400;
+  r.c.on_radio(buf, encode(d, buf, sizeof(buf)));
+  CHECK(r.p.csv_sets.size() == 1);
+  r.run(70000);
+  CHECK(r.gw.completed == 3);
+  // Each copy a new file xfer, cycling in 200-255.
+  std::vector<uint8_t> xs;
+  for (uint8_t x : r.gw.begin_xfers)
+    if (xs.empty() || xs.back() != x) xs.push_back(x);
+  CHECK(xs.size() == 3);
+  for (size_t k = 1; k < xs.size(); k++) CHECK(xs[k] == file_xfer_after(xs[k - 1]));
+  CHECK(r.p.live == live0);
+
+  // VOICE_TEXT for a file xfer: answered "gone", the recorder untouched.
+  VoiceMsg t;
+  t.type = VType::Text;
+  t.sender = kSenderGateway;
+  t.floor = 0;
+  t.u.text.xfer = xs.back();
+  t.u.text.status = (uint8_t)VoiceStatus::Ok;
+  t.u.text.len = 2;
+  memcpy(t.u.text.text, "hi", 3);
+  r.deliver_voice(t);
+  bool gone = false;
+  for (const Sent &f : r.p.vout) {
+    VoiceMsg g;
+    if (voice_decode(f.bytes.data(), f.bytes.size(), g) && g.type == VType::Got && g.u.got.kind == (uint8_t)VType::Text)
+      gone = g.u.got.result == (uint8_t)VoiceGotResult::Gone && g.u.got.key == voice_text_key(xs.back(), 0);
+  }
+  CHECK(gone);
+  r.run(100);
+  CHECK(r.c.view().voice.ui == VoiceUi::Idle && r.c.view().voice.text_seq == 0);
+}
+
+static void test_comfort_send_lossy() {
+  // A big file (about 100 chunks) over a link that loses DATA and ACKs: it still arrives whole.
+  FileRig r;
+  const std::string file = fake_comfort_csv(220, 13);
+  r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+  r.gw.drop_data_pct = 12;
+  r.gw.drop_ack_pct = 35;
+  r.begin();
+  const long live0 = r.p.live;
+  char line[200];
+  CHECK(r.c.comfort_send_now(line, sizeof(line)));
+  r.run(15 * 60000);
+  CHECK(r.gw.completed >= 1);
+  std::string name, body;
+  CHECK(parse_file_payload(r.gw.last_payload, name, body));
+  CHECK(body == file);
+  CHECK(r.c.comfort_send_info().sent == 1);
+  CHECK(r.p.live == live0);
+  CHECK(r.gw.unpure == 0);
+  CHECK(r.p.logged(" resends") && !r.p.logged(", 0 resends"));  // the losses were made up by resends
+
+  // Over 255 x 237 bytes: the header row and the newest lines go, and say so.
+  FileRig b;
+  const std::string huge = fake_comfort_csv(1000, 17);
+  CHECK(huge.size() > kFilePayloadMax);
+  b.p.files.files["comfort.csv"].assign(huge.begin(), huge.end());
+  b.begin();
+  CHECK(b.c.comfort_send_now(line, sizeof(line)));
+  b.run(60000);
+  CHECK(b.gw.completed == 1 && b.gw.n_chunks == 255);
+  CHECK(parse_file_payload(b.gw.last_payload, name, body));
+  CHECK(body.size() < huge.size() && b.gw.last_payload.size() <= kFilePayloadMax);
+  CHECK(body.compare(0, strlen(kComfortCsvHeader), kComfortCsvHeader) == 0);
+  CHECK(huge.compare(huge.size() - (body.size() - strlen(kComfortCsvHeader)), std::string::npos,
+                     body.substr(strlen(kComfortCsvHeader))) == 0);
+  CHECK(b.p.logged("the newest that fit"));
+}
+
+static void test_comfort_send_backoff() {
+  // The Pi has no voice service: every BEGIN is aborted. Tried again after 2, 4, 8, 16, 32, 60, 60 min.
+  FileRig r;
+  const std::string file = fake_comfort_csv(20, 19);
+  r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+  r.gw.mode = FakeC6::AbortBegin;
+  r.begin();
+  const long live0 = r.p.live;
+  r.run(Controller::kComfortSendBootMs + 1000);
+  CHECK(r.file_begins() == 1);
+  CHECK(r.p.logged("failed (no Pi)"));
+  CHECK(r.c.comfort_send_info().fails == 1 && r.c.comfort_send_info().failed == 1);
+  r.run((2 + 4 + 8 + 16 + 32 + 60 + 60) * 60000u + 5000);
+  std::vector<uint32_t> starts;  // the first BEGIN of each xfer
+  for (size_t k = 0; k < r.gw.begin_xfers.size(); k++)
+    if (k == 0 || r.gw.begin_xfers[k] != r.gw.begin_xfers[k - 1]) starts.push_back(r.gw.begin_at[k]);
+  const uint32_t want_min[] = {2, 4, 8, 16, 32, 60, 60};
+  CHECK(starts.size() == 8);
+  for (size_t k = 1; k < starts.size() && k < 8; k++) {
+    int32_t gap = (int32_t)(starts[k] - starts[k - 1]);
+    CHECK(gap >= (int32_t)(want_min[k - 1] * 60000u) && gap < (int32_t)(want_min[k - 1] * 60000u + 3000));
+  }
+  CHECK(r.p.live == live0);
+  // The C6 says nothing at all (an old one, or none): "gateway old" after 1.5 s, VOICE_ABORTs sent.
+  r.gw.mode = FakeC6::Silent;
+  char line[200];
+  r.c.comfort_send_now(line, sizeof(line));  // the backoff starts again
+  CHECK(r.c.comfort_send_info().fails == 0);
+  const int b0 = r.gw.begins, a0 = r.gw.aborts;
+  r.run(3000);
+  CHECK(r.gw.begins > b0 + 3 && r.gw.aborts == a0 + kVoiceAbortSends);
+  CHECK(r.p.logged("failed (gateway old)"));
+  CHECK(r.c.comfort_send_info().fails == 1);
+  // The Pi back: the next try goes through, and the count starts again.
+  r.gw.mode = FakeC6::Ack;
+  r.run(2 * 60000 + 5000);
+  CHECK(r.gw.completed == 1 && r.c.comfort_send_info().fails == 0 && r.c.comfort_send_info().sent == 1);
+  CHECK(r.p.live == live0);
+
+  // A radio that refuses everything: the job fails on its own timers, nothing loops.
+  FileRig q;
+  q.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+  q.begin();
+  q.p.radio_ok = false;
+  const long ql0 = q.p.live;
+  q.c.comfort_send_now(line, sizeof(line));
+  q.run(5000);
+  CHECK(q.c.comfort_send_info().failed == 1 && !q.c.comfort_send_info().sending);
+  CHECK(q.p.live == ql0);  // nothing held for the job
+}
+
+static void test_comfort_send_waits() {
+  char line[200];
+  const std::string file = fake_comfort_csv(25, 23);
+  // A voice recording under way: the copy waits for it, then goes.
+  {
+    FileRig r;
+    r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+    r.p.mic_ok = true;
+    r.begin();
+    CHECK(r.c.voice_press(VoicePurpose::Dictation));
+    r.run(200);
+    CHECK(r.gw.begins >= 1 && !file_xfer(r.gw.begin_xfers.back()));
+    CHECK(r.c.comfort_send_now(line, sizeof(line)));
+    CHECK(strstr(line, "busy") != nullptr);
+    r.run(30000);
+    CHECK(r.file_begins() == 0);
+    CHECK(r.c.comfort_send_info().due);
+    r.c.voice_cancel();
+    r.run(Controller::kComfortSendWaitMs + 2000);
+    CHECK(r.file_begins() >= 1);
+    r.run(10000);
+    CHECK(r.gw.completed == 1);
+  }
+  // A copy under way gives way to a recording: ABORT for the copy, the recording's BEGIN, the copy again later.
+  {
+    FileRig r;
+    const std::string big = fake_comfort_csv(200, 29);
+    r.p.files.files["comfort.csv"].assign(big.begin(), big.end());
+    r.p.mic_ok = true;
+    r.begin();
+    r.c.comfort_send_now(line, sizeof(line));
+    r.run(100);
+    CHECK(r.c.comfort_send_info().sending);
+    const uint8_t fx = r.gw.xfer;
+    CHECK(file_xfer(fx));
+    CHECK(r.c.voice_press(VoicePurpose::Dictation));
+    r.run(400);
+    CHECK(!r.c.comfort_send_info().sending && r.c.comfort_send_info().failed == 0);
+    CHECK(r.gw.aborts >= 1 && !file_xfer(r.gw.xfer));
+    CHECK(r.p.logged("stopped for a voice recording"));
+    r.c.voice_cancel();
+    r.run(Controller::kComfortSendAfterMs + 15000);
+    CHECK(r.gw.completed == 1 && r.c.comfort_send_info().sent == 1);
+    std::string name, body;
+    CHECK(parse_file_payload(r.gw.last_payload, name, body) && body == big);
+  }
+  // Only room for one big block more than the copy needs (PSRAM tight): the press still gets its clip,
+  // because the copy's block is freed before the clip's is asked for (review fix, 2026-12-10).
+  {
+    FileRig r;
+    const std::string big = fake_comfort_csv(200, 31);
+    r.p.files.files["comfort.csv"].assign(big.begin(), big.end());
+    r.p.mic_ok = true;
+    r.begin();
+    r.c.comfort_send_now(line, sizeof(line));
+    r.run(100);
+    CHECK(r.c.comfort_send_info().sending);
+    r.p.max_live = r.p.live;  // the copy's block is live: no second one beside it
+    CHECK(r.c.voice_press(VoicePurpose::Dictation));
+    CHECK(!r.c.comfort_send_info().sending && !r.p.logged("not enough memory"));
+    r.run(400);
+    CHECK(!file_xfer(r.gw.xfer));
+    r.c.voice_cancel();
+    r.run(1000);
+    r.p.max_live = -1;
+    r.run(Controller::kComfortSendAfterMs + 15000);
+    CHECK(r.gw.completed >= 1 && r.c.comfort_send_info().sent == 1);
+  }
+  // Upstairs relaying a downstairs recording: a copy under way stops (not a failure), none starts while
+  // the relay keeps moving, and it goes kComfortRelayQuietMs after the relay falls quiet.
+  {
+    FileRig r;
+    const std::string big = fake_comfort_csv(200, 37);
+    r.p.files.files["comfort.csv"].assign(big.begin(), big.end());
+    r.begin();
+    r.c.comfort_send_now(line, sizeof(line));
+    r.run(100);
+    CHECK(r.c.comfort_send_info().sending);
+    r.p.relayed += 5;
+    r.run(100);
+    CHECK(!r.c.comfort_send_info().sending && r.c.comfort_send_info().failed == 0);
+    CHECK(r.p.logged("stopped for a relayed recording"));
+    const int begins0 = r.file_begins();
+    r.c.comfort_send_now(line, sizeof(line));
+    CHECK(strstr(line, "busy") != nullptr);
+    for (int k = 0; k < 30; k++) {  // a minute of relaying: nothing from the copy
+      r.p.relayed += 40;
+      r.run(2000);
+    }
+    CHECK(r.file_begins() == begins0 && r.c.comfort_send_info().due);
+    r.run(Controller::kComfortRelayQuietMs + Controller::kComfortSendWaitMs + 15000);
+    CHECK(r.gw.completed == 1 && r.c.comfort_send_info().sent == 1);
+    std::string name, body;
+    CHECK(parse_file_payload(r.gw.last_payload, name, body) && body == big);
+  }
+  // An update starting: not then.
+  {
+    FileRig r;
+    r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+    r.begin();
+    CHECK(r.c.update_both());
+    r.c.comfort_send_now(line, sizeof(line));
+    r.run(1500);
+    CHECK(r.file_begins() == 0);
+  }
+  // A gateway that takes ADPCM only (C6 0.5): waits, said once; mu-law in its next hello: goes.
+  {
+    FileRig r;
+    r.hello_key = kVoiceHelloKey;
+    r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+    r.begin();
+    r.c.comfort_send_now(line, sizeof(line));
+    CHECK(strstr(line, "mu-law") != nullptr);
+    r.run(5 * 60000);
+    CHECK(r.gw.begins == 0);
+    int said = 0;
+    for (const std::string &l : r.p.logs) said += l.find("has not said it takes mu-law") != std::string::npos ? 1 : 0;
+    CHECK(said == 1);
+    r.hello_key = kVoiceHelloKeyMulaw;
+    r.hello();
+    r.run(Controller::kComfortSendNoMulawMs + 15000);
+    CHECK(r.gw.completed == 1);
+  }
+  // No comfort.csv: nothing sent, and nothing tried again until an answer comes.
+  {
+    FileRig r;
+    r.begin();
+    r.c.comfort_send_now(line, sizeof(line));
+    r.run(60000);
+    CHECK(r.gw.begins == 0 && r.p.logged("empty or missing") && !r.c.comfort_send_info().due);
+  }
+  // The downstairs panel never sends it.
+  {
+    FileRig r(Floor::Downstairs);
+    r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+    r.begin();
+    CHECK(!r.c.comfort_send_now(line, sizeof(line)));
+    r.run(Controller::kComfortSendBootMs + 60000);
+    CHECK(r.file_begins() == 0);
+  }
+}
+
+static void test_xfer_ranges() {
+  // Recordings never use 200-255 and copies never 1-199, from any start-up seed.
+  for (uint32_t seed : {1u, 77u, 12345u, 999999u}) {
+    FileRig r;
+    r.p.rnd = seed;
+    r.p.mic_ok = true;
+    const std::string file = fake_comfort_csv(5, seed);
+    r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+    r.begin();
+    for (int k = 0; k < 230; k++) {
+      CHECK(r.c.voice_press(VoicePurpose::Dictation));
+      r.run(40);
+      r.c.voice_cancel();
+      r.run(400);
+    }
+    char line[200];
+    for (int k = 0; k < 70; k++) {
+      r.c.comfort_send_now(line, sizeof(line));
+      r.run(3000);
+    }
+    CHECK(r.gw.completed >= 70);
+    int voice = 0, files = 0;
+    for (uint8_t x : r.gw.begin_xfers) {
+      if (file_xfer(x)) files++;
+      else {
+        voice++;
+        CHECK(x >= 1 && x <= kVoiceXferMax);
+      }
+    }
+    CHECK(voice >= 230 && files >= 70);
+    // Every value of each range came round (they cycle), and xfer 0 never.
+    std::vector<bool> seen(256, false);
+    for (uint8_t x : r.gw.begin_xfers) seen[x] = true;
+    CHECK(!seen[0]);
+    bool all = true;
+    for (int x = 1; x <= 255; x++) all = all && seen[x];
+    CHECK(all);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The upstairs screen picture for the phone (Mike, 2026-12-15; core/screen_shot.h)
+
+// The fake screen. 0: smooth bands and blocks (one part); 1: every pixel random (about 20 parts, the
+// worst case); 2: random on every 8th row only (a few parts, more with a smaller VoiceRec).
+static uint16_t shot_pat(int pattern, int x, int y) {
+  uint32_t h = (uint32_t)x * 73856093u ^ (uint32_t)y * 19349663u ^ 0x9E3779B9u;
+  h ^= h >> 13;
+  h *= 0x5bd1e995u;
+  h ^= h >> 15;
+  if (pattern == 1 || (pattern == 2 && y % 8 == 0)) return (uint16_t)(h >> 8);
+  uint16_t c = (uint16_t)((y / 24) * 0x0841u);
+  if ((x / 100 + y / 60) % 3 == 0) c ^= 0x001F;
+  if (x >= 300 && x < 500 && y >= 200 && y < 280) c = 0xFFFF;
+  return c;
+}
+
+int VoicePlatform::screen_rows(int y0, int n, uint16_t *band, int band_rows, bool (*row)(void *, int, const uint16_t *),
+                               void *ctx, uint8_t &flags) {
+  screen_calls++;
+  if (n > screen_max_rows) screen_max_rows = n;
+  if (screen_ret < 0) return -1;
+  if (zero_left != 0) {
+    if (zero_left > 0) zero_left--;
+    return 0;
+  }
+  if (!band || !row || n < 1 || n > band_rows || y0 < 0 || y0 + n > kShotH) {
+    screen_bad++;
+    return -1;
+  }
+  for (int i = 0; i < n; i++)
+    for (int x = 0; x < kShotW; x++) band[(size_t)i * kShotW + x] = shot_pat(pattern, x, y0 + i);
+  flags |= screen_flags;
+  int handed = 0;  // rows taken: a refused first row gives 0 (the controller must still end the part)
+  for (int i = 0; i < n; i++) {
+    if (!row(ctx, y0 + i, band + (size_t)i * kShotW)) break;
+    handed++;
+  }
+  return handed;
+}
+
+// The Pi's request: a DISMISS from the gateway for message id msg, on this floor.
+static void shot_ask(FileRig &r, uint32_t msg, uint8_t floor = 0) {
+  VoiceMsg d;
+  d.type = VType::Dismiss;
+  d.sender = kSenderGateway;
+  d.floor = floor;
+  d.u.dismiss.id = msg;
+  r.deliver_voice(d);
+}
+static void shot_ask_id(FileRig &r, uint16_t id) { shot_ask(r, kShotMsgBase + id); }
+
+// The panel's GOT for that DISMISS since the last pump (the last one): its result, or -1 for none.
+static int shot_got(const FileRig &r, uint32_t msg) {
+  int res = -1;
+  for (const Sent &f : r.p.vout) {
+    VoiceMsg g;
+    if (voice_decode(f.bytes.data(), f.bytes.size(), g) && g.type == VType::Got &&
+        g.u.got.kind == (uint8_t)VType::Dismiss && g.u.got.key == msg)
+      res = g.u.got.result;
+  }
+  return res;
+}
+
+struct ShotSeen {
+  std::string name;
+  uint16_t w = 0, h = 0, y0 = 0, rows = 0, id = 0;
+  uint8_t k = 0, flags = 0;
+  std::vector<uint8_t> codes;
+};
+// A picture part's payload: the TCFILE1 line (CRC checked) and the 16-byte head. False for anything else.
+static bool shot_parse(const std::string &payload, ShotSeen &s) {
+  std::string body;
+  if (!parse_file_payload(payload, s.name, body) || body.size() < kShotPartHead) return false;
+  const uint8_t *b = (const uint8_t *)body.data();
+  if (b[0] != 'T' || b[1] != 'Q' || b[2] != 1 || b[3] != 1) return false;
+  auto u16 = [&](int o) { return (uint16_t)(b[o] | (b[o + 1] << 8)); };
+  s.w = u16(4);
+  s.h = u16(6);
+  s.y0 = u16(8);
+  s.rows = u16(10);
+  s.id = u16(12);
+  s.k = b[14];
+  s.flags = b[15];
+  s.codes.assign(b + kShotPartHead, b + body.size());
+  return true;
+}
+static int shot_parts_of(const FakeC6 &gw, uint16_t id) {
+  int n = 0;
+  for (const std::string &pl : gw.payloads) {
+    ShotSeen s;
+    n += shot_parse(pl, s) && s.id == id ? 1 : 0;
+  }
+  return n;
+}
+// Every part of picture id the C6 has whole: names, heads, rows in order with no gaps, the last flag on
+// the last only, each decoded alone (tq65_decode) and equal to the pattern. The parts, or 0 on any fault.
+static int shot_check(const FakeC6 &gw, uint16_t id, int pattern, uint8_t want_flags = 0) {
+  int k = 0, y = 0;
+  bool ok = true, last = false;
+  for (const std::string &pl : gw.payloads) {
+    ShotSeen s;
+    if (!shot_parse(pl, s) || s.id != id) continue;
+    k++;
+    char want[40];
+    snprintf(want, sizeof(want), "shot-%u-%d.tq", (unsigned)id, k);
+    ok = ok && s.name == want && s.k == k && s.w == kShotW && s.h == kShotH && s.y0 == y && s.rows >= 1 && !last &&
+         y + s.rows <= kShotH && pl.size() <= kFilePayloadMax;
+    if (!ok) break;
+    std::vector<uint16_t> out((size_t)s.rows * kShotW);
+    ok = tq65_decode(s.codes.data(), s.codes.size(), (uint16_t)kShotW, s.rows, out.data());
+    for (int i = 0; ok && i < s.rows; i++)
+      for (int x = 0; ok && x < kShotW; x++) ok = out[(size_t)i * kShotW + x] == shot_pat(pattern, x, y + i);
+    last = (s.flags & kShotLast) != 0;
+    ok = ok && (s.flags & ~kShotLast) == want_flags;
+    y += s.rows;
+    ok = ok && last == (y == kShotH);
+  }
+  CHECK(ok);
+  CHECK(y == kShotH && last);
+  return ok && y == kShotH ? k : 0;
+}
+// The err part's word for picture id, or "" if none came.
+static std::string shot_err_seen(const FakeC6 &gw, uint16_t id) {
+  char want[40];
+  snprintf(want, sizeof(want), "shot-%u-err.txt", (unsigned)id);
+  for (const std::string &pl : gw.payloads) {
+    std::string name, body;
+    if (parse_file_payload(pl, name, body) && name == want) return body;
+  }
+  return "";
+}
+// The other panel's STATE saying it takes voice messages (SEND is offered).
+static void shot_peer_voice(FileRig &r) {
+  Msg m;
+  m.type = MsgType::State;
+  m.sender = kSenderDownstairs;
+  m.seq = 900;
+  m.u.state.status = (uint8_t)Status::Open;
+  m.u.state.flags = (uint8_t)kStateVoice;
+  m.u.state.clock_quality = kClockManual;
+  uint8_t buf[kMaxMsg];
+  r.c.on_radio(buf, encode(m, buf, sizeof(buf)));
+}
+
+static void test_shot_request() {
+  FileRig r;
+  r.begin();
+  const long live0 = r.p.live;
+  // A request: GOT Ok at once; the C6's resend (a lost GOT) is Ok too and starts nothing more.
+  const uint32_t m = kShotMsgBase + 4242;
+  shot_ask(r, m);
+  CHECK(shot_got(r, m) == (int)VoiceGotResult::Ok);
+  CHECK(r.c.shot_info().waiting);
+  r.pump();
+  shot_ask(r, m);
+  CHECK(shot_got(r, m) == (int)VoiceGotResult::Ok);
+  r.run(10000);
+  CHECK(r.c.shot_info().jobs == 1 && !r.c.shot_info().running && !r.c.shot_info().waiting);
+  CHECK(shot_check(r.gw, 4242, 0) == 1);
+  CHECK(r.p.live == live0);
+  shot_ask(r, m);  // within the minute: Ok, no second picture
+  CHECK(shot_got(r, m) == (int)VoiceGotResult::Ok);
+  r.run(10000);
+  CHECK(r.c.shot_info().jobs == 1 && shot_parts_of(r.gw, 4242) == 1);
+  r.run(Controller::kShotRepeatMs);  // later, the same R is a new picture
+  shot_ask(r, m);
+  r.run(10000);
+  CHECK(r.c.shot_info().jobs == 2 && shot_parts_of(r.gw, 4242) == 2);
+  // R 0 is not a request: gone, nothing drawn.
+  const int calls = r.p.screen_calls;
+  shot_ask(r, kShotMsgBase);
+  CHECK(shot_got(r, kShotMsgBase) == (int)VoiceGotResult::Gone);
+  r.run(3000);
+  CHECK(r.p.screen_calls == calls);
+  // A request never touches the inbox; a phone's Got it for a real message still removes it.
+  r.c.voice_test_arrival("Dinner at six");
+  CHECK(r.c.voice_inbox().count() == 1);
+  const uint32_t mid = r.c.voice_inbox().data().msg[0].id;
+  CHECK(!shot_msg(mid));
+  r.pump();
+  shot_ask_id(r, 77);
+  CHECK(shot_got(r, kShotMsgBase + 77) == (int)VoiceGotResult::Ok && r.c.voice_inbox().count() == 1);
+  r.pump();
+  shot_ask(r, mid);
+  CHECK(shot_got(r, mid) == (int)VoiceGotResult::Ok && r.c.voice_inbox().count() == 0);
+  r.pump();
+  shot_ask(r, mid);
+  CHECK(shot_got(r, mid) == (int)VoiceGotResult::Gone);
+  r.run(10000);
+  CHECK(shot_check(r.gw, 77, 0) == 1 && r.p.live == live0);
+  // Nothing in any log line but numbers and words: never a pixel.
+  for (const std::string &l : r.p.logs) CHECK(l.size() < 160);
+
+  // The downstairs panel can't take pictures: gone, nothing drawn or sent.
+  FileRig d(Floor::Downstairs);
+  d.begin();
+  shot_ask(d, kShotMsgBase + 5, 1);
+  CHECK(shot_got(d, kShotMsgBase + 5) == (int)VoiceGotResult::Gone);
+  d.run(5000);
+  CHECK(d.p.screen_calls == 0 && d.gw.payloads.empty() && !d.c.shot_info().waiting);
+  char line[200];
+  CHECK(!d.c.shot_now(line, sizeof(line)));
+  CHECK(strstr(line, "only the upstairs panel") != nullptr);
+}
+
+static void test_shot_upload() {
+  FileRig r;
+  r.p.screen_flags = kShotSheet | kShotSaver;  // a sheet was open, the screensaver running
+  r.begin();
+  r.run(100);  // the first tick sets the backlight
+  const long live0 = r.p.live;
+  const uint8_t bl0 = r.p.backlight;
+  const size_t played0 = r.p.played.size();
+  char line[200];
+  CHECK(r.c.shot_now(line, sizeof(line)));
+  CHECK(strstr(line, "starts now") != nullptr);
+  r.run(10000);
+  const Controller::ShotInfo si = r.c.shot_info();
+  CHECK(si.jobs == 1 && si.failed == 0 && !si.running);
+  CHECK(shot_check(r.gw, si.id, 0, kShotSheet | kShotSaver) == 1);
+  // An ordinary file upload: mu-law Dictation, 237-byte chunks, END with the byte count and speech 1.
+  CHECK(r.gw.purpose == (uint8_t)VoicePurpose::Dictation);
+  CHECK(r.gw.codec == (uint8_t)VoiceCodec::Mulaw && r.gw.cs == kVoiceChunkSamplesMulaw);
+  CHECK(r.gw.speech == 1 && r.gw.n_samples == r.gw.last_payload.size() && r.gw.unpure == 0 && r.gw.bad == 0);
+  CHECK(r.gw.done_xfers.size() == 1 && file_xfer(r.gw.done_xfers[0]));
+  CHECK(r.gw.aborts == 0 && r.gw.overlaps == 0);
+  // Freed; drawn in bands of 16 rows at most; logged by part; the panel not woken, no sound.
+  CHECK(r.p.live == live0);
+  CHECK(r.p.screen_bad == 0 && r.p.screen_max_rows <= 16 && r.p.screen_calls >= kShotH / 16);
+  CHECK(r.p.logged(": part 1, rows 0-479, ") && r.p.logged("sent whole, 1 parts") && r.p.logged("a sheet left out"));
+  CHECK(r.p.played.size() == played0 && r.p.backlight == bl0);
+  CHECK(r.c.view().voice.ui == VoiceUi::Idle);
+  // Each picture a new file xfer, after the last.
+  CHECK(r.c.shot_now(line, sizeof(line)));
+  r.run(10000);
+  CHECK(r.gw.done_xfers.size() == 2 && r.gw.done_xfers[1] == file_xfer_after(r.gw.done_xfers[0]));
+  CHECK(r.c.shot_info().jobs == 2 && r.p.live == live0);
+}
+
+static void test_shot_parts() {
+  // Every pixel random: many parts, one after another, each on the next file xfer, all decoded.
+  FileRig r;
+  r.p.pattern = 1;
+  r.begin();
+  const long live0 = r.p.live;
+  shot_ask_id(r, 999);
+  r.run(120000);
+  const int parts = shot_check(r.gw, 999, 1);
+  CHECK(parts >= 15 && parts <= kShotMaxParts);
+  CHECK((int)r.gw.done_xfers.size() == parts);
+  for (size_t k = 1; k < r.gw.done_xfers.size(); k++) CHECK(r.gw.done_xfers[k] == file_xfer_after(r.gw.done_xfers[k - 1]));
+  CHECK(r.gw.overlaps == 0 && r.gw.aborts == 0);
+  CHECK(r.c.shot_info().jobs == 1 && r.c.shot_info().failed == 0);
+  CHECK(r.p.live == live0);
+  std::printf("screen shot: noise %d parts\n", parts);
+}
+
+static void test_shot_memory() {
+  // Only a 64-chunk VoiceRec and an 8-row band fit: smaller parts, more of them, the same picture.
+  FileRig r;
+  r.p.pattern = 2;
+  r.p.max_bytes = 20000;
+  r.begin();
+  const long live0 = r.p.live;
+  shot_ask_id(r, 31);
+  r.run(90000);
+  const int small = shot_check(r.gw, 31, 2);
+  CHECK(r.p.logged("bands of 8 rows") && r.p.screen_max_rows <= 8);
+  for (const std::string &pl : r.gw.payloads) CHECK(pl.size() <= (size_t)64 * kVoiceChunkBytes);
+  CHECK(r.p.live == live0);
+  FileRig b;
+  b.p.pattern = 2;
+  b.begin();
+  shot_ask_id(b, 31);
+  b.run(90000);
+  const int big = shot_check(b.gw, 31, 2);
+  CHECK(big >= 1 && small > big);
+  std::printf("screen shot: 8-row noise %d parts at 255 chunks, %d at 64\n", big, small);
+
+  // No room for the picture at all: the err part "nomem", in one chunk, and nothing drawn.
+  FileRig q;
+  q.p.max_bytes = 4000;
+  q.begin();
+  const long q0 = q.p.live;
+  shot_ask_id(q, 32);
+  q.run(10000);
+  CHECK(shot_err_seen(q.gw, 32) == "nomem");
+  CHECK(q.gw.payloads.size() == 1 && q.gw.n_chunks == 1 && q.p.screen_calls == 0);
+  CHECK(q.c.shot_info().failed == 1 && !q.c.shot_info().running && q.p.live == q0);
+
+  // Not even that: logged only.
+  FileRig z;
+  z.begin();
+  const long z0 = z.p.live;
+  z.p.max_live = z.p.live;
+  shot_ask_id(z, 33);
+  z.run(5000);
+  CHECK(z.gw.payloads.empty() && z.p.logged("not even for the err part") && z.p.live == z0);
+  z.p.max_live = -1;
+
+  // Every pixel random in 64-chunk parts would need about 80: 24 parts, then the err part "toomany".
+  FileRig t;
+  t.p.pattern = 1;
+  t.p.max_bytes = 20000;
+  t.begin();
+  const long t0 = t.p.live;
+  shot_ask_id(t, 34);
+  t.run(240000);
+  CHECK(shot_err_seen(t.gw, 34) == "toomany");
+  CHECK(shot_parts_of(t.gw, 34) == kShotMaxParts);
+  CHECK(!t.c.shot_info().running && t.p.live == t0 && t.gw.overlaps == 0);
+}
+
+static void test_shot_render() {
+  // The screen can't be drawn: the err part "render".
+  FileRig r;
+  r.p.screen_ret = -1;
+  r.begin();
+  const long live0 = r.p.live;
+  shot_ask_id(r, 41);
+  r.run(5000);
+  CHECK(shot_err_seen(r.gw, 41) == "render" && r.p.live == live0);
+  // "Not now" for over 5 s: render too, not sooner.
+  FileRig z;
+  z.p.zero_left = -1;
+  z.begin();
+  const long z0 = z.p.live;
+  shot_ask_id(z, 42);
+  z.run(4000);
+  CHECK(z.gw.payloads.empty() && z.c.shot_info().running);
+  z.run(3000);
+  CHECK(shot_err_seen(z.gw, 42) == "render" && z.p.live == z0);
+  // "Not now" for a moment (a reveal): the picture follows.
+  FileRig y;
+  y.p.zero_left = 30;
+  y.begin();
+  shot_ask_id(y, 43);
+  y.run(10000);
+  CHECK(shot_check(y.gw, 43, 0) == 1 && shot_err_seen(y.gw, 43).empty());
+}
+
+static void test_shot_waits() {
+  char line[200];
+  // A recording under way: the picture waits, then goes once it ends.
+  {
+    FileRig r;
+    r.p.mic_ok = true;
+    r.begin();
+    CHECK(r.c.voice_press(VoicePurpose::Dictation));
+    r.run(200);
+    shot_ask_id(r, 51);
+    CHECK(shot_got(r, kShotMsgBase + 51) == (int)VoiceGotResult::Ok);
+    r.run(10000);
+    CHECK(shot_parts_of(r.gw, 51) == 0 && r.c.shot_info().waiting && r.p.screen_calls == 0);
+    CHECK(r.p.logged("screen shot 51: waiting, the voice link is busy"));
+    r.c.voice_cancel();
+    r.run(10000);
+    CHECK(shot_check(r.gw, 51, 0) == 1);
+  }
+  // A relayed recording that keeps going: given up after 45 s, with no err part.
+  {
+    FileRig r;
+    r.begin();
+    r.p.relayed += 5;
+    r.run(100);
+    shot_ask_id(r, 52);
+    for (int k = 0; k < 25; k++) {
+      r.p.relayed += 40;
+      r.run(2000);
+    }
+    CHECK(r.p.logged("screen shot 52: given up after 45 s"));
+    CHECK(!r.c.shot_info().waiting && r.c.shot_info().failed == 1 && r.gw.payloads.empty());
+    r.run(30000);
+    CHECK(r.gw.payloads.empty() && r.p.screen_calls == 0);
+  }
+  // A gateway that takes ADPCM only: given up too, nothing sent.
+  {
+    FileRig r;
+    r.hello_key = kVoiceHelloKey;
+    r.begin();
+    shot_ask_id(r, 53);
+    r.run(50000);
+    CHECK(r.p.logged("has not said it takes mu-law") && r.p.logged("screen shot 53: given up"));
+    CHECK(r.gw.begins == 0);
+  }
+  // A comfort copy under way finishes first, then the picture; never both at once.
+  {
+    FileRig r;
+    const std::string big = fake_comfort_csv(200, 41);
+    r.p.files.files["comfort.csv"].assign(big.begin(), big.end());
+    r.begin();
+    CHECK(r.c.comfort_send_now(line, sizeof(line)));
+    r.run(100);
+    CHECK(r.c.comfort_send_info().sending);
+    shot_ask_id(r, 54);
+    r.run(200);
+    CHECK(r.c.comfort_send_info().sending && r.c.shot_info().waiting && !r.c.shot_info().running);
+    r.run(30000);
+    CHECK(r.gw.payloads.size() == 2);
+    std::string name, body;
+    CHECK(!r.gw.payloads.empty() && parse_file_payload(r.gw.payloads[0], name, body) && name == "comfort.csv" && body == big);
+    CHECK(shot_check(r.gw, 54, 0) == 1 && r.gw.overlaps == 0 && r.c.comfort_send_info().sent == 1);
+  }
+  // A picture and a copy due together: the picture first, then the copy.
+  {
+    FileRig r;
+    const std::string file = fake_comfort_csv(60, 43);
+    r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+    r.begin();
+    shot_ask_id(r, 55);
+    CHECK(r.c.comfort_send_now(line, sizeof(line)));
+    CHECK(strstr(line, "screen picture goes first") != nullptr);
+    r.run(30000);
+    CHECK(r.gw.payloads.size() == 2);
+    std::string name, body;
+    CHECK(r.gw.payloads.size() == 2 && parse_file_payload(r.gw.payloads[1], name, body) && name == "comfort.csv");
+    CHECK(shot_check(r.gw, 55, 0) == 1 && r.gw.overlaps == 0 && r.c.comfort_send_info().sent == 1);
+  }
+}
+
+static void test_shot_cancel() {
+  // A recording mid-picture: the part's upload stopped (VOICE_ABORT), the picture's memory freed before
+  // the clip's is asked for, and nothing more of that picture.
+  {
+    FileRig r;
+    r.p.pattern = 1;
+    r.p.mic_ok = true;
+    r.begin();
+    const long live0 = r.p.live;
+    shot_ask_id(r, 61);
+    for (int k = 0; k < 500 && !(r.gw.open && !r.gw.complete && file_xfer(r.gw.xfer) && r.gw.completed >= 1); k++) r.run(20);
+    CHECK(r.c.shot_info().running && r.gw.open && !r.gw.complete);
+    const int a0 = r.gw.aborts;
+    r.p.max_live = r.p.live;  // no block beside the picture's: the clip only fits once they are freed
+    CHECK(r.c.voice_press(VoicePurpose::Dictation));
+    CHECK(!r.c.shot_info().running && r.p.logged("screen shot 61: stopped for a voice recording"));
+    CHECK(!r.p.logged("not enough memory"));
+    r.run(400);
+    CHECK(r.gw.aborts > a0 && !file_xfer(r.gw.xfer));
+    r.c.voice_cancel();
+    r.p.max_live = -1;
+    const int parts = shot_parts_of(r.gw, 61);
+    r.run(60000);
+    CHECK(shot_parts_of(r.gw, 61) == parts && r.c.shot_info().jobs == 0 && r.c.shot_info().failed == 1);
+    CHECK(r.p.live == live0);
+  }
+  // While a part is being drawn: the same.
+  {
+    FileRig r;
+    r.p.pattern = 2;  // the first part takes several ticks to draw
+    r.p.mic_ok = true;
+    r.begin();
+    const long live0 = r.p.live;
+    shot_ask_id(r, 62);
+    r.run(40);
+    CHECK(r.c.shot_info().running && r.gw.begins == 0);
+    CHECK(r.c.voice_press(VoicePurpose::Dictation));
+    CHECK(!r.c.shot_info().running);
+    r.c.voice_cancel();
+    r.run(5000);
+    CHECK(shot_parts_of(r.gw, 62) == 0 && r.p.live == live0);
+  }
+  // A SAY from this panel, an update starting, a relayed recording: each stops it.
+  for (int why = 0; why < 3; why++) {
+    FileRig r;
+    r.p.pattern = 1;
+    r.begin();
+    const long live0 = r.p.live;
+    shot_ask_id(r, (uint16_t)(63 + why));
+    r.run(2000);
+    CHECK(r.c.shot_info().running);
+    shot_peer_voice(r);  // just now: no other panel answers here, so it soon reads No signal
+    if (why == 0) CHECK(r.c.voice_send("Back at six"));
+    if (why == 1) CHECK(r.c.update_both());
+    if (why == 2) r.p.relayed += 5;
+    r.run(100);
+    CHECK(!r.c.shot_info().running && r.c.shot_info().failed == 1 && r.p.live == live0);
+    CHECK(r.p.logged(why == 0 ? "stopped for a message or a phone push"
+                     : why == 1 ? "stopped for an update starting"
+                                : "stopped for a relayed recording"));
+  }
+  // Newer requests while one runs: only the latest waits, and it runs after.
+  {
+    FileRig r;
+    r.p.pattern = 2;
+    r.begin();
+    const long live0 = r.p.live;
+    shot_ask_id(r, 64);
+    r.run(300);
+    CHECK(r.c.shot_info().running);
+    shot_ask_id(r, 65);
+    shot_ask_id(r, 66);
+    CHECK(r.c.shot_info().waiting && r.p.logged("screen shot 66: asked (in place of 65"));
+    r.run(60000);
+    CHECK(shot_check(r.gw, 64, 2) >= 1 && shot_parts_of(r.gw, 65) == 0 && shot_check(r.gw, 66, 2) >= 1);
+    CHECK(r.c.shot_info().jobs == 2 && r.gw.overlaps == 0 && r.p.live == live0);
+  }
+  // The floor changed mid-picture: it ends, freed.
+  {
+    FileRig r;
+    r.p.pattern = 1;
+    r.begin();
+    const long live0 = r.p.live;
+    shot_ask_id(r, 67);
+    r.run(2000);
+    CHECK(r.c.shot_info().running);
+    Settings s = r.s;
+    s.floor = Floor::Downstairs;
+    r.c.apply_settings(s);
+    CHECK(!r.c.shot_info().running && r.p.live == live0);
+  }
+}
+
+static void test_shot_ids() {
+  // Message ids never fall in the picture requests' block: a test arrival's, and a SAY's.
+  FileRig r;
+  r.begin();
+  r.p.forced = {kShotMsgBase + 0x1234u, kShotMsgBase, 0x12345678u};
+  r.c.voice_test_arrival("Hello");
+  CHECK(r.c.voice_inbox().count() == 1);
+  CHECK(r.c.voice_inbox().data().msg[0].id == (0x12345678u | 1u));
+  shot_peer_voice(r);
+  r.pump();
+  r.p.forced = {0u, kShotMsgBase + 9u, kShotMsgBase + 0xFFFFu, 0x0BADF00Du};
+  CHECK(r.c.voice_send("Hi there"));
+  uint32_t say = 0;
+  for (const Sent &f : r.p.vout) {
+    VoiceMsg g;
+    if (voice_decode(f.bytes.data(), f.bytes.size(), g) && g.type == VType::Say) say = g.u.say.id;
+  }
+  CHECK(say == 0x0BADF00Du);
+  // The block's edges.
+  CHECK(!shot_msg(0x5C5BFFFFu) && shot_msg(0x5C5C0000u) && shot_msg(0x5C5CFFFFu) && !shot_msg(0x5C5D0000u));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Automatic pictures on downstairs status changes (Mike, 2026-12-16)
+
+// A STATE from the other panel (downstairs to upstairs, or upstairs to downstairs with from_up).
+static void shot_state(FileRig &r, Status st, Sub sub, uint32_t until = 0, bool from_up = false) {
+  static uint16_t seq = 2000;
+  Msg m;
+  m.type = MsgType::State;
+  m.sender = from_up ? kSenderUpstairs : kSenderDownstairs;
+  m.seq = seq++;
+  m.u.state.status = (uint8_t)st;
+  m.u.state.until = until;
+  m.u.state.sub = (uint8_t)sub;
+  m.u.state.has_sub = 1;
+  m.u.state.flags = (uint8_t)kStateSubstatus;
+  m.u.state.clock_quality = kClockManual;
+  uint8_t buf[kMaxMsg];
+  r.c.on_radio(buf, encode(m, buf, sizeof(buf)));
+}
+// The picture ids the C6 has parts of, in order of their first part, with kShotAuto set or not.
+static std::vector<uint16_t> shot_ids(const FakeC6 &gw, bool automatic) {
+  std::vector<uint16_t> ids;
+  for (const std::string &pl : gw.payloads) {
+    ShotSeen s;
+    if (!shot_parse(pl, s) || ((s.flags & kShotAuto) != 0) != automatic) continue;
+    bool seen = false;
+    for (uint16_t i : ids) seen = seen || i == s.id;
+    if (!seen) ids.push_back(s.id);
+  }
+  return ids;
+}
+// Every err part's R, in order.
+static std::vector<uint16_t> shot_err_ids(const FakeC6 &gw) {
+  std::vector<uint16_t> ids;
+  for (const std::string &pl : gw.payloads) {
+    std::string name, body;
+    unsigned id = 0;
+    if (parse_file_payload(pl, name, body) && sscanf(name.c_str(), "shot-%u-err.txt", &id) == 1) ids.push_back((uint16_t)id);
+  }
+  return ids;
+}
+// Runs until an automatic picture has started (at most ms). The time it took, or -1.
+static int shot_until_auto(FileRig &r, uint32_t ms) {
+  const uint32_t n0 = r.c.shot_info().autos;
+  for (uint32_t t = 0; t <= ms; t += 20) {
+    if (r.c.shot_info().autos != n0) return (int)t;
+    r.run(20);
+  }
+  return -1;
+}
+
+static void test_shot_auto_change() {
+  FileRig r;
+  r.begin();
+  r.run(100);
+  const long live0 = r.p.live;
+  // The first STATE since start-up: one picture 4 s later, kShotAuto in every part's head.
+  shot_state(r, Status::Open, Sub::Courtesy);
+  r.run(Controller::kShotAutoSettleMs - 100);
+  CHECK(r.c.shot_info().auto_due && r.c.shot_info().autos == 0 && r.p.screen_calls == 0);
+  r.run(10000);
+  std::vector<uint16_t> a = shot_ids(r.gw, true);
+  CHECK(a.size() == 1 && shot_ids(r.gw, false).empty());
+  CHECK(!a.empty() && shot_check(r.gw, a[0], 0, kShotAuto) == 1);
+  CHECK(r.c.shot_info().autos == 1 && r.c.shot_info().autos_ok == 1 && !r.c.shot_info().auto_due);
+  CHECK(r.p.logged("automatic (first downstairs status since start-up)"));
+  CHECK(r.p.live == live0);
+  // The same values again (resends, a PleaseReply answer): nothing.
+  for (int k = 0; k < 3; k++) {
+    shot_state(r, Status::Open, Sub::Courtesy);
+    r.run(10000);
+  }
+  CHECK(r.c.shot_info().autos == 1 && shot_ids(r.gw, true).size() == 1 && !r.c.shot_info().auto_due);
+  // A status change: one picture, 4 s later and not sooner.
+  shot_state(r, Status::Busy, Sub::Courtesy);
+  CHECK(r.c.shot_info().auto_due);
+  const int t = shot_until_auto(r, 10000);
+  CHECK(t >= (int)Controller::kShotAutoSettleMs - 20 && t <= (int)Controller::kShotAutoSettleMs + 40);
+  r.run(10000);
+  a = shot_ids(r.gw, true);
+  CHECK(a.size() == 2 && a[1] != a[0] && shot_check(r.gw, a[1], 0, kShotAuto) == 1);
+  CHECK(r.p.logged("automatic (downstairs status changed)"));
+  // A status and then its substatus 1 s apart: one picture, 4 s after the second.
+  r.run(30000);
+  shot_state(r, Status::Sleeping, Sub::Quiet);
+  r.run(1000);
+  shot_state(r, Status::Sleeping, Sub::PreferNo);
+  const int t2 = shot_until_auto(r, 10000);
+  CHECK(t2 >= (int)Controller::kShotAutoSettleMs - 20 && t2 <= (int)Controller::kShotAutoSettleMs + 40);
+  r.run(30000);
+  CHECK(r.c.shot_info().autos == 3 && shot_ids(r.gw, true).size() == 3);
+  // The substatus alone, and the timer alone, each make one.
+  shot_state(r, Status::Sleeping, Sub::Quiet);
+  r.run(30000);
+  CHECK(r.c.shot_info().autos == 4);
+  shot_state(r, Status::Sleeping, Sub::Quiet, 1792630800u);
+  r.run(30000);
+  CHECK(r.c.shot_info().autos == 5 && r.c.shot_info().autos_ok == 5);
+  CHECK(shot_ids(r.gw, false).empty() && r.gw.overlaps == 0 && r.p.live == live0);
+  // Never a pixel in the log.
+  for (const std::string &l : r.p.logs) CHECK(l.size() < 160);
+
+  // The downstairs panel never takes automatic pictures.
+  FileRig d(Floor::Downstairs);
+  d.begin();
+  shot_state(d, Status::Open, Sub::Courtesy, 0, true);
+  d.run(10000);
+  shot_state(d, Status::Busy, Sub::Courtesy, 0, true);
+  d.run(30000);
+  CHECK(d.p.screen_calls == 0 && d.gw.payloads.empty());
+  CHECK(d.c.shot_info().autos == 0 && !d.c.shot_info().auto_due);
+}
+
+static void test_shot_auto_spacing() {
+  FileRig r;
+  r.begin();
+  r.run(100);
+  shot_state(r, Status::Open, Sub::Courtesy);
+  CHECK(shot_until_auto(r, 6000) >= 0);  // the start-up picture
+  // A change 6 s after that one started: due at 10 s, but the gap makes it start at 20 s.
+  r.run(6000);
+  shot_state(r, Status::Busy, Sub::Courtesy);
+  const int t = shot_until_auto(r, 30000);
+  CHECK(t >= 14000 - 40 && t <= 14000 + 40);
+  CHECK(r.c.shot_info().autos == 2);
+  // Changes every 3 s for 30 s: each pushes it on, but it goes 20 s after the run's first change.
+  r.run(30000);
+  bool busy = false;
+  shot_state(r, Status::Open, Sub::Courtesy);
+  uint32_t first_at = r.p.mono, start_at = 0;
+  const uint32_t n0 = r.c.shot_info().autos;
+  for (int k = 0; k < 10; k++) {
+    for (int i = 0; i < 150; i++) {
+      r.run(20);
+      if (!start_at && r.c.shot_info().autos != n0) start_at = r.p.mono;
+    }
+    busy = !busy;
+    shot_state(r, busy ? Status::Busy : Status::Open, Sub::Courtesy);
+  }
+  CHECK(start_at && start_at - first_at >= Controller::kShotAutoMergeMaxMs - 40 &&
+        start_at - first_at <= Controller::kShotAutoMergeMaxMs + 40);
+  r.run(30000);
+  CHECK(r.c.shot_info().autos == n0 + 2);  // the changes after it started made one more
+
+  // At most 60 an hour: the 61st waits until the hour since the first has passed.
+  FileRig h;
+  h.begin();
+  h.run(100);
+  const uint32_t h0 = h.p.mono;
+  for (int k = 0; k < 61; k++) {
+    shot_state(h, (k % 2) ? Status::Busy : Status::Open, Sub::Courtesy);
+    h.run(25000);
+  }
+  CHECK(h.c.shot_info().autos == (uint32_t)Controller::kShotAutoPerHour && h.c.shot_info().auto_due);
+  CHECK(h.p.logged("60 automatic pictures in the last hour"));
+  const uint32_t first_start = h0 + Controller::kShotAutoSettleMs;
+  h.run(first_start + 3600000u - h.p.mono - 1000);
+  CHECK(h.c.shot_info().autos == (uint32_t)Controller::kShotAutoPerHour);
+  h.run(3000);
+  CHECK(h.c.shot_info().autos == (uint32_t)Controller::kShotAutoPerHour + 1);
+  h.run(10000);
+  CHECK(h.c.shot_info().autos_ok == (uint32_t)Controller::kShotAutoPerHour + 1 && h.gw.overlaps == 0);
+  // Over 24.8 days later the old starts read as long ago, not as "less than an hour" or "inside the gap".
+  h.p.mono += 0x80000000u + 600000u;
+  h.run(5000);
+  shot_state(h, Status::Busy, Sub::Courtesy);  // the 61st was Open
+  CHECK(shot_until_auto(h, 30000) >= 0);
+  CHECK(h.c.shot_info().autos == (uint32_t)Controller::kShotAutoPerHour + 2);
+
+  // A run held past its 20 s cap by a busy link: a change just before the link frees still gets time to
+  // be drawn, and the picture shows it (it isn't drawn on the next tick with the old tile).
+  FileRig b;
+  b.begin();
+  b.p.relayed += 5;
+  b.run(100);
+  shot_state(b, Status::Open, Sub::Courtesy);
+  for (int k = 0; k < 10; k++) {  // the link busy until about 25 s
+    b.p.relayed += 40;
+    b.run(1000);
+  }
+  b.run(13800);
+  CHECK(b.c.shot_info().autos == 0 && b.c.shot_info().auto_due);
+  shot_state(b, Status::Busy, Sub::Courtesy);
+  const int tb = shot_until_auto(b, 10000);
+  CHECK(tb >= (int)Controller::kShotAutoMinSettleMs - 20 && tb <= (int)Controller::kShotAutoMinSettleMs + 60);
+  b.run(30000);
+  CHECK(b.c.shot_info().autos == 1 && shot_ids(b.gw, true).size() == 1 && b.gw.overlaps == 0);
+}
+
+static void test_shot_auto_requests() {
+  // A request waiting for the link is never replaced; drawn after the automatic one's due time, it stands
+  // in for it: one picture, the Pi's.
+  {
+    FileRig r;
+    r.begin();
+    r.p.relayed += 5;
+    r.run(100);
+    shot_ask_id(r, 71);
+    shot_state(r, Status::Open, Sub::Courtesy);
+    for (int k = 0; k < 4; k++) {  // the link busy for 8 s
+      r.p.relayed += 40;
+      r.run(2000);
+    }
+    CHECK(r.c.shot_info().waiting && r.c.shot_info().auto_due && r.gw.payloads.empty());
+    r.run(30000);
+    CHECK(shot_check(r.gw, 71, 0) == 1 && shot_ids(r.gw, true).empty());
+    CHECK(r.c.shot_info().autos == 0 && !r.c.shot_info().auto_due && r.p.logged("stands in for the automatic picture"));
+  }
+  // A request taken before the due time: it goes first, the automatic one after it.
+  {
+    FileRig r;
+    r.begin();
+    r.run(100);
+    shot_state(r, Status::Open, Sub::Courtesy);
+    r.run(500);
+    shot_ask_id(r, 72);
+    r.run(30000);
+    CHECK(shot_check(r.gw, 72, 0) == 1);
+    const std::vector<uint16_t> a = shot_ids(r.gw, true);
+    CHECK(a.size() == 1 && !a.empty() && a[0] != 72 && shot_check(r.gw, a[0], 0, kShotAuto) == 1);
+    std::string name, body;
+    CHECK(r.gw.payloads.size() == 2 && parse_file_payload(r.gw.payloads[0], name, body) && name == "shot-72-1.tq");
+  }
+  // A request while an automatic picture runs: it waits behind it, then goes.
+  {
+    FileRig r;
+    r.p.pattern = 2;
+    r.begin();
+    r.run(100);
+    const long live0 = r.p.live;
+    shot_state(r, Status::Open, Sub::Courtesy);
+    CHECK(shot_until_auto(r, 6000) >= 0);
+    r.run(40);
+    CHECK(r.c.shot_info().running);
+    shot_ask_id(r, 73);
+    CHECK(r.c.shot_info().waiting);
+    r.run(60000);
+    const std::vector<uint16_t> a = shot_ids(r.gw, true);
+    CHECK(a.size() == 1 && !a.empty() && shot_check(r.gw, a[0], 2, kShotAuto) >= 1 && shot_check(r.gw, 73, 2) >= 1);
+    CHECK(r.c.shot_info().jobs == 2 && r.gw.overlaps == 0 && r.p.live == live0);
+  }
+  // R: never the Pi's last request's, never the last automatic one's.
+  {
+    FileRig r;
+    r.begin();
+    r.run(100);
+    shot_ask_id(r, 74);
+    r.run(10000);
+    r.p.forced = {0u, 74u, 0x00010000u + 74u, 75u};
+    shot_state(r, Status::Open, Sub::Courtesy);
+    r.run(10000);
+    std::vector<uint16_t> a = shot_ids(r.gw, true);
+    CHECK(a.size() == 1 && !a.empty() && a[0] == 75);
+    r.run(30000);
+    r.p.forced = {75u, 76u};
+    shot_state(r, Status::Busy, Sub::Courtesy);
+    r.run(10000);
+    a = shot_ids(r.gw, true);
+    CHECK(a.size() == 2 && a[1] == 76);
+  }
+}
+
+static void test_shot_auto_waits() {
+  // The link busy for longer than 120 s: given up, tried once more 30 s later (and that one goes).
+  {
+    FileRig r;
+    r.begin();
+    r.p.relayed += 5;
+    r.run(100);
+    const long live0 = r.p.live;
+    shot_state(r, Status::Open, Sub::Courtesy);
+    const uint32_t t0 = r.p.mono;
+    while (r.p.mono - t0 < Controller::kShotAutoSettleMs + Controller::kShotAutoWaitMaxMs - 2000) {
+      r.p.relayed += 40;
+      r.run(1000);
+    }
+    CHECK(!r.p.logged("automatic picture given up") && r.c.shot_info().auto_due);
+    for (int k = 0; k < 4; k++) {
+      r.p.relayed += 40;
+      r.run(1000);
+    }
+    CHECK(r.p.logged("automatic picture given up after 120 s waiting (the voice link is busy)"));
+    CHECK(r.p.logged("tried again in 30 s") && r.c.shot_info().auto_due && r.c.shot_info().autos == 0);
+    const int t = shot_until_auto(r, 60000);
+    CHECK(t >= 26000 && t <= 30000 + 100);
+    r.run(10000);
+    CHECK(shot_ids(r.gw, true).size() == 1 && r.c.shot_info().autos_ok == 1 && r.p.live == live0);
+  }
+  // A picture that fails (the screen is never free to draw): no err part (nobody waits for it), one more
+  // try 30 s later with a new R, then nothing until the next change.
+  {
+    FileRig r;
+    r.begin();
+    r.run(100);
+    r.p.zero_left = -1;
+    const long live0 = r.p.live;
+    shot_state(r, Status::Open, Sub::Courtesy);
+    r.run(15000);
+    CHECK(shot_err_ids(r.gw).empty() && r.p.logged("automatic picture not made (render)") &&
+          r.c.shot_info().auto_due);
+    r.run(Controller::kShotAutoRetryMs);
+    CHECK(shot_err_ids(r.gw).empty() && r.p.logged("automatic (trying again)"));
+    CHECK(r.p.logged("not tried again until the next change") && !r.c.shot_info().auto_due);
+    r.run(120000);
+    CHECK(shot_err_ids(r.gw).empty() && r.c.shot_info().autos == 2 && r.c.shot_info().autos_ok == 0);
+    CHECK(r.p.live == live0);
+    // The next change: a picture again.
+    r.p.zero_left = 0;
+    shot_state(r, Status::Busy, Sub::Courtesy);
+    r.run(10000);
+    CHECK(shot_ids(r.gw, true).size() == 1 && r.c.shot_info().autos_ok == 1 && r.p.live == live0);
+  }
+  // No screen at all (a build without one): no err part, no retry, and no automatic picture ever again.
+  {
+    FileRig r;
+    r.p.screen_ret = -1;
+    r.begin();
+    r.run(100);
+    const long live0 = r.p.live;
+    shot_state(r, Status::Open, Sub::Courtesy);
+    r.run(Controller::kShotAutoRetryMs + 20000);
+    CHECK(shot_err_ids(r.gw).empty() && r.c.shot_info().autos == 1 && !r.c.shot_info().auto_due);
+    const int calls = r.p.screen_calls;
+    shot_state(r, Status::Busy, Sub::Courtesy);
+    r.run(60000);
+    CHECK(r.c.shot_info().autos == 1 && r.p.screen_calls == calls && r.p.live == live0);
+  }
+  // A recording mid-picture stops it: tried once more 30 s later.
+  {
+    FileRig r;
+    r.p.pattern = 1;
+    r.p.mic_ok = true;
+    r.begin();
+    r.run(100);
+    const long live0 = r.p.live;
+    shot_state(r, Status::Open, Sub::Courtesy);
+    CHECK(shot_until_auto(r, 6000) >= 0);
+    r.run(2000);
+    CHECK(r.c.shot_info().running);
+    CHECK(r.c.voice_press(VoicePurpose::Dictation));
+    CHECK(!r.c.shot_info().running && r.c.shot_info().auto_due);
+    r.c.voice_cancel();
+    r.run(Controller::kShotAutoRetryMs + 120000);
+    const std::vector<uint16_t> a = shot_ids(r.gw, true);
+    CHECK(a.size() == 2 && r.c.shot_info().autos == 2 && r.c.shot_info().autos_ok == 1);
+    CHECK(!a.empty() && shot_check(r.gw, a.back(), 1, kShotAuto) >= 15 && r.p.live == live0);
+  }
+  // After a restart the gateway's hello can be late: the 120 s count starts when it's heard.
+  {
+    FileRig r;
+    r.hellos = false;
+    r.c.begin(r.s, OwnState(), DogState());  // no hello yet
+    r.run(100);
+    shot_state(r, Status::Open, Sub::Courtesy);
+    r.run(200000);
+    CHECK(r.c.shot_info().auto_due && r.gw.payloads.empty() && !r.p.logged("automatic picture given up"));
+    CHECK(r.p.logged("automatic picture waiting, the gateway has not said it takes mu-law"));
+    r.hellos = true;
+    r.hello();
+    r.run(10000);
+    CHECK(shot_ids(r.gw, true).size() == 1 && r.c.shot_info().autos_ok == 1);
+  }
+  // A comfort copy due with an automatic picture ready: the picture first, never both at once.
+  {
+    FileRig r;
+    char line[200];
+    const std::string file = fake_comfort_csv(60, 47);
+    r.p.files.files["comfort.csv"].assign(file.begin(), file.end());
+    r.begin();
+    r.run(100);
+    shot_state(r, Status::Open, Sub::Courtesy);
+    r.run(Controller::kShotAutoSettleMs);
+    CHECK(r.c.comfort_send_now(line, sizeof(line)));
+    r.run(40000);
+    std::string name, body;
+    CHECK(r.gw.payloads.size() == 2 && parse_file_payload(r.gw.payloads[1], name, body) && name == "comfort.csv");
+    CHECK(shot_ids(r.gw, true).size() == 1 && r.gw.overlaps == 0 && r.c.comfort_send_info().sent == 1);
+  }
+}
+
 int main(int argc, char **argv) {
   const char *wav_dir = argc > 1 ? argv[1] : nullptr;
   test_sht4x();
@@ -7120,6 +8875,7 @@ int main(int argc, char **argv) {
   test_nomail();
   test_notice_mask_and_queue();
   test_notice_no_gateway();
+  test_tap_light();
   test_presence_filter();
   test_presence_settings_migration();
   test_presence_notice_mask_saved();
@@ -7136,6 +8892,24 @@ int main(int argc, char **argv) {
   test_substatus_ring_rules();
   test_substatus_sleeping_saved();
   test_substatus_away_one_out();
+  test_file_payload();
+  test_comfort_send_upload();
+  test_comfort_send_lossy();
+  test_comfort_send_backoff();
+  test_comfort_send_waits();
+  test_xfer_ranges();
+  test_shot_request();
+  test_shot_upload();
+  test_shot_parts();
+  test_shot_memory();
+  test_shot_render();
+  test_shot_waits();
+  test_shot_cancel();
+  test_shot_ids();
+  test_shot_auto_change();
+  test_shot_auto_spacing();
+  test_shot_auto_requests();
+  test_shot_auto_waits();
   std::printf("%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

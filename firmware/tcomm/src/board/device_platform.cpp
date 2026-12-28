@@ -336,6 +336,28 @@ uint8_t *DevicePlatform::read_file(const char *name, size_t &len) {
   return buf;
 }
 
+// Called in the LVGL task, like read_file: a file still waiting to be written answers from memory.
+size_t DevicePlatform::read_file_part(const char *name, size_t off, uint8_t *out, size_t n, size_t &size) {
+  lock_files();
+  for (int i = npend_ - 1; i >= 0; i--) {
+    if (strcmp(pend_[i].name, name)) continue;
+    size = pend_[i].len;
+    size_t k = 0;
+    if (out && off < pend_[i].len) {
+      k = pend_[i].len - off < n ? pend_[i].len - off : n;
+      memcpy(out, pend_[i].buf + off, k);
+    }
+    unlock_files();
+    return k;
+  }
+  uint32_t t0 = millis();
+  size_t got = calendar_read_part(name, off, out, n, size);
+  unlock_files();
+  uint32_t ms = millis() - t0;
+  if (ms >= 50) elog("calendar: %lu bytes of %s read in %lu ms", (unsigned long)got, name, (unsigned long)ms);
+  return got;
+}
+
 // Called in the LVGL task: queued for the loop task, which writes it (flush_saves).
 void DevicePlatform::write_file(const char *name, uint8_t *buf, size_t len) {
   lock_files();

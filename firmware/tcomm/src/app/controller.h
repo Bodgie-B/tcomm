@@ -22,7 +22,10 @@
 #include "../core/voice_proto.h"
 #include "../core/voice_tx.h"     // piece B: the upload and the SAY / PUSH retries
 #include "../core/voice_inbox.h"  // piece B: the arrival inbox
+#include "../core/file_send.h"    // comfort.csv to the Pi over the voice link (Mike, 2026-12-10)
+#include "../core/screen_shot.h"  // the upstairs screen picture for the phone (Mike, 2026-12-15)
 #include <stdlib.h>
+#include <string.h>
 
 namespace tc {
 
@@ -98,6 +101,23 @@ class Platform {
     (void)len;
     free_big(buf);
   }
+  // Part of one of those files: up to n bytes from offset off into out (n 0: only the size). Returns
+  // the bytes read and sets size to the whole file's (0 and 0 when there is no such file). For the
+  // copy of comfort.csv to the Pi (Mike, 2026-12-10; file_send.h), so a file that grows for years is
+  // never held whole. The panel reads just that part from the card; this default reads the whole
+  // file with read_file (the PC's tests and simulator).
+  virtual size_t read_file_part(const char *name, size_t off, uint8_t *out, size_t n, size_t &size) {
+    size_t len = 0;
+    uint8_t *b = read_file(name, len);
+    size = b ? len : 0;
+    size_t k = 0;
+    if (b && out && off < len) {
+      k = len - off < n ? len - off : n;
+      memcpy(out, b + off, k);
+    }
+    free_big(b);
+    return k;
+  }
   // Display tests (Settings > Test), on the panel only: a label for the current choice, and the
   // next choice. strip_drawing: draw the artwork through internal RAM.
   virtual void display_test_label(char *out, size_t n) {
@@ -121,6 +141,11 @@ class Platform {
     (void)len;
     return false;
   }
+  // Voice frames this panel has taken in to relay for the other one (upstairs passing on a downstairs
+  // recording, and the gateway's ACKs back to it), since start-up. They never reach the controller, but
+  // they share this panel's air cap, so a comfort.csv copy waits while the count moves (review fix,
+  // 2026-12-10). Default: none.
+  virtual uint32_t voice_relayed() { return 0; }
   // The capture handoff (board::voice_rec_begin, _stop, _release). rec comes from alloc_big and
   // voice_rec_init; free it only after voice_rec_release returned true. begin false: no microphone
   // here, or one is already recording (rec stays the caller's).
@@ -147,6 +172,23 @@ class Platform {
   virtual bool load_voice_inbox(VoiceInboxData &d) {
     (void)d;
     return false;
+  }
+  // The upstairs screen picture for the phone (Mike, 2026-12-15; core/screen_shot.h). Draws rows
+  // y0 .. y0+n-1 of the main screen off-screen, band_rows at a time into band (800 x band_rows pixels,
+  // RGB565), and hands each row to row(ctx, y, px) in order, stopping when it returns false. Never
+  // shows on the panel, never wakes it. flags gets kShotSheet (a sheet was open and left out) and
+  // kShotSaver (the screensaver is running). Returns the rows handed to row, 0 = not now (try again
+  // later), -1 = can't. Called from tick() with the LVGL lock held. Default: no display.
+  virtual int screen_rows(int y0, int n, uint16_t *band, int band_rows, bool (*row)(void *, int, const uint16_t *),
+                          void *ctx, uint8_t &flags) {
+    (void)y0;
+    (void)n;
+    (void)band;
+    (void)band_rows;
+    (void)row;
+    (void)ctx;
+    (void)flags;
+    return -1;
   }
 };
 
@@ -323,6 +365,7 @@ class Controller : public CalendarSource {
   // Upstairs or downstairs rings the other floor. Refused (nothing sent) while the other floor's
   // substatus has its bell off (Mike, 2026-11-26: its DOORBELL shows the words instead).
   void tap_bell();
+  void tap_light();                              // the kitchen light's button (upstairs; Mike, 2026-12-27)
   bool tap_dog();
   // The mail badge: upstairs marks mail for downstairs, or takes it back; downstairs acknowledges
   // it. False when there was nothing to do (downstairs, with no mail waiting).
@@ -489,6 +532,81 @@ class Controller : public CalendarSource {
   void voice_meter();
   static constexpr uint32_t kVoiceMeterEveryMs = 200, kVoiceMeterHoldMs = 1000;
 
+  // ---- comfort.csv to the Pi over the voice link (Mike, 2026-12-10; core/file_send.h) ----
+  // The upstairs panel (it talks to the gateway directly, and keeps the same file as downstairs) sends
+  // its comfort.csv: once kComfortSendBootMs after start-up, kComfortSendAfterMs after an answer is
+  // added or marked removed (repeats coalesce), and on the serial `comfortsend`. Never while a voice
+  // recording, its upload, a SAY or a phone push is under way, nor while an update is starting or a relayed
+  // downstairs recording passes through (kComfortRelayQuietMs): it waits
+  // kComfortSendWaitMs and looks again. Only when the gateway takes mu-law (its hello). A failure is tried
+  // again after 2, 4, 8 ... minutes, at most 60. Log lines give the byte count and the result, never the
+  // file's contents.
+  static constexpr uint32_t kComfortSendBootMs = 180000;
+  static constexpr uint32_t kComfortSendAfterMs = 60000;
+  static constexpr uint32_t kComfortSendWaitMs = 10000;
+  static constexpr uint32_t kComfortSendNoMulawMs = 60000;  // the gateway hasn't said it takes mu-law: look again
+  static constexpr uint32_t kComfortSendBackoffMaxMin = 60;
+  // A relayed downstairs recording seen this recently (Platform::voice_relayed moved) stops a copy under
+  // way and holds the next one off: the copy has no deadline, the recording does (review fix, 2026-12-10).
+  static constexpr uint32_t kComfortRelayQuietMs = 15000;
+  // Serial `comfortsend`: sends at the next tick (the backoff starts again). A line for the serial
+  // reply: what happens now and how the last one went. False on the downstairs panel.
+  bool comfort_send_now(char *out, size_t n);
+  // What the copy is doing, for the serial reply and the tests.
+  struct ComfortSendInfo {
+    bool due;          // one is waiting for its time (or for the link to be free)
+    uint32_t at;       // mono ms it is due
+    bool sending;      // a job is under way
+    uint8_t xfer;      // the job's xfer (or the last one's)
+    uint8_t fails;     // failures in a row (the backoff)
+    uint32_t sent;     // jobs that reached the C6 whole since start-up
+    uint32_t failed;   // and that failed
+  };
+  ComfortSendInfo comfort_send_info() const;
+
+  // ---- The upstairs screen picture for the phone (Mike, 2026-12-15; core/screen_shot.h) ----
+  // The Pi asks with a DISMISS whose id is in the reserved block (shot_msg). The upstairs panel draws its
+  // main screen off-screen (Platform::screen_rows) a few bands a tick, packs it (TQ65) into parts and
+  // sends each part as a file upload ("shot-R-K.tq"), one after another, sharing the comfort.csv sender
+  // (never both at once: a due picture goes first, a copy under way finishes first). It waits while the
+  // voice link is busy (comfort_send_blocked) or the gateway has not said mu-law, and gives up after
+  // kShotWaitMaxMs. A voice recording, a SAY or phone push, a relayed recording or an update starting
+  // while a picture runs stops it (the Pi times out). Logs give ids, parts, rows, bytes and times only.
+  static constexpr uint32_t kShotWaitMaxMs = 45000;   // waiting for the link: give up (no err part)
+  static constexpr uint32_t kShotRepeatMs = 60000;    // the same R again within this: only GOT Ok
+  static constexpr uint32_t kShotZeroMaxMs = 5000;    // screen_rows "not now" this long: err "render"
+  static constexpr int kShotBandsPerTick = 2;         // screen_rows calls a tick (about 16-35 ms)
+  // Automatic pictures (Mike, 2026-12-16: "a new main screen image to the Pi each time a status is changed
+  // in the basement"). On the upstairs panel, a STATE from downstairs whose status, substatus or timer
+  // changed (or the first one heard since start-up) makes one picture, nobody asking, with kShotAuto in
+  // every part's head. It waits kShotAutoSettleMs so the new tile is drawn and a status and a substatus
+  // picked together make one picture. It's the same job as a requested one, but a request always wins: an
+  // automatic one never replaces a waiting request, and a request drawn at or after its due time drops it.
+  // The caps are for safety only. A failed or given-up one is tried once more, then not until the next
+  // change. Always on, upstairs only, no phone notice.
+  static constexpr uint32_t kShotAutoSettleMs = 4000;     // after the change (another pushes it on)
+  static constexpr uint32_t kShotAutoMergeMaxMs = 20000;  // never later than this after a run's first change
+  static constexpr uint32_t kShotAutoMinSettleMs = 2000;  // but always this long after the newest change
+  static constexpr uint32_t kShotAutoGapMs = 20000;       // at most one automatic picture started this often
+  static constexpr int kShotAutoPerHour = 60;             // and at most this many in any hour
+  static constexpr uint32_t kShotAutoWaitMaxMs = 120000;  // waiting for the link (from when the gateway is heard)
+  static constexpr uint32_t kShotAutoRetryMs = 30000;     // a failed one is tried once more this much later
+  // Serial `shotsend`: a picture with a random R, as if the Pi had asked. A line for the serial reply.
+  // False on the downstairs panel.
+  bool shot_now(char *out, size_t n);
+  struct ShotInfo {
+    bool running;      // a job holds memory (drawing or sending)
+    bool waiting;      // a request waits for the link or for the running job
+    uint16_t id;       // the running job's R (or the last one's)
+    uint8_t part;      // the part being drawn or sent
+    uint32_t jobs;     // pictures sent whole since start-up
+    uint32_t failed;   // and ended any other way (failed, stopped, err part, given up)
+    bool auto_due;     // an automatic picture waits (its settle time, the spacing, or the link)
+    uint32_t autos;    // automatic pictures started since start-up
+    uint32_t autos_ok; // and sent whole
+  };
+  ShotInfo shot_info() const;
+
  private:
   // Platform::radio_send_voice as the VoiceLink voice_tx sends through (looked up at call time).
   class VLink : public VoiceLink {
@@ -499,10 +617,10 @@ class Controller : public CalendarSource {
    private:
     Controller *c_;
   };
-  // The larger state, about 3.7 KB on the panel: the voice upload, its retries and inbox, the voice
-  // text and the view (field fix 2026-11-20). One block from Platform::alloc_state (PSRAM on the panel),
-  // made here and freed by ~Controller, so the controller in internal RAM is smaller than before the
-  // voice work. The members below that name its parts are references into it; nothing else changes.
+  // The larger state, about 5.3 KB on the panel: the voice upload, its retries and inbox, the comfort.csv
+  // copy (1.6 KB of it, 2026-12-10), the screen picture's state (about 0.25 KB, 2026-12-15), the voice text and the view (field fix 2026-11-20). One block from
+  // Platform::alloc_state (PSRAM on the panel), made here and freed by ~Controller, so the controller in
+  // internal RAM is smaller than before the voice work. The members below that name its parts are references into it; nothing else changes.
   struct Store {
     VoiceTx vtx;
     VoiceOut vout;
@@ -518,6 +636,72 @@ class Controller : public CalendarSource {
     uint8_t vmeter_level = 0;
     bool vmeter_on = false;
     uint32_t vmeter_at = 0, vmeter_read = 0;
+    // comfort.csv to the Pi (Mike, 2026-12-10), here (PSRAM) for the same reason. The payload lives in
+    // frec (alloc_big) only while a job runs.
+    FileTx ftx;
+    VoiceRec *frec = nullptr;
+    uint8_t fxfer = 0;           // the last file xfer used (200-255)
+    bool fdue = false;           // a copy is wanted at fat
+    uint32_t fat = 0;
+    uint8_t ffails = 0;          // failures in a row
+    bool fmulaw_logged = false;  // "waiting for mu-law" said once per wait
+    uint32_t fstart = 0;         // when the job started
+    FilePayload fpay = {};
+    uint32_t fsent = 0, ffailed = 0;
+    uint32_t frelay_n = 0;       // Platform::voice_relayed at the last tick
+    uint32_t frelay_at = 0;      // when it last moved
+    bool frelay_init = false;    // frelay_n has been read once
+    bool frelay_seen = false;    // it has moved since start-up
+    // Whose job ftx and frec are (Mike, 2026-12-15): a comfort.csv copy or a screen picture, never both.
+    uint8_t fkind = 0;           // FileKind
+    // The screen picture (Mike, 2026-12-15), here (PSRAM). The band and the row above come from
+    // alloc_big only while a job runs; the parts are built in frec.
+    uint8_t shot_phase = 0;      // ShotPhase
+    bool shot_want = false;      // a request waits (only the latest is kept)
+    uint16_t shot_want_id = 0;
+    uint32_t shot_wait_from = 0; // since when it has waited for the link (kShotWaitMaxMs at most)
+    bool shot_wait_logged = false;
+    bool shot_last_any = false;  // the last R taken and when: a repeat within kShotRepeatMs starts nothing
+    uint16_t shot_last_id = 0;
+    uint32_t shot_last_at = 0;
+    uint16_t shot_id = 0;        // the running job's R
+    uint8_t shot_k = 0;          // its part being drawn or sent, 1-24
+    uint8_t shot_flags = 0;      // that part's ShotFlags so far
+    bool shot_full = false;      // that part's next row did not fit
+    uint16_t shot_y = 0;         // the next row to draw
+    uint16_t shot_y0 = 0;        // the part's first row
+    uint16_t *shot_band = nullptr;
+    uint16_t *shot_prev = nullptr;
+    uint8_t shot_band_rows = 0;
+    uint8_t shot_chunks = 0;     // frec's size in chunks (255, 128 or 64; 1 for an err part alone)
+    bool shot_zero = false;      // screen_rows said "not now" since shot_zero_at
+    uint32_t shot_zero_at = 0;
+    uint32_t shot_start = 0, shot_part_at = 0;
+    uint32_t shot_bytes = 0;     // payload bytes sent whole so far
+    uint32_t shot_done = 0, shot_failed = 0;
+    const char *shot_err = nullptr;  // the err part's word being sent
+    Tq65Enc shot_enc;
+    // The running job (Mike, 2026-12-16): automatic, and if so the second try; sent whole.
+    bool shot_auto = false;
+    bool shot_auto_retry = false;
+    bool shot_ok = false;
+    // An automatic picture waiting to start (one at a time; later changes merge into it).
+    bool sauto_on = false;
+    bool sauto_off = false;        // this build has no screen to draw (tests, other builds): never again
+    bool sauto_retry = false;      // it's the one try more after a failure
+    bool sauto_boot = false;       // it's for the first STATE since start-up
+    uint32_t sauto_first = 0;      // the run's first change (kShotAutoMergeMaxMs)
+    uint32_t sauto_due = 0;        // its settle time ends
+    bool sauto_ready = false;      // due, spaced and under the hour cap: waits only for the link
+    uint32_t sauto_wait_from = 0;  // since when (kShotAutoWaitMaxMs)
+    bool sauto_wait_logged = false;
+    bool sauto_cap_logged = false;
+    bool sauto_any = false;        // one has started since start-up, at sauto_last_start, with sauto_last_id
+    uint32_t sauto_last_start = 0;
+    uint16_t sauto_last_id = 0;
+    uint32_t sauto_starts[kShotAutoPerHour] = {};  // start times, a ring: sauto_i is the oldest once full
+    uint8_t sauto_n = 0, sauto_i = 0;
+    uint32_t sauto_count = 0, sauto_done = 0;
   };
   static Store *make_store(Platform &p);
   Store *store_;  // first, so the references below can use it
@@ -580,6 +764,31 @@ class Controller : public CalendarSource {
   void voice_save_inbox();
   void tick_voice_ping(uint32_t now);
   void fill_voice_view(VoiceView &vv, const WallTime &w);
+  // comfort.csv to the Pi (Mike, 2026-12-10)
+  void comfort_send_later(uint32_t delay_ms);  // wanted in delay_ms (an earlier time already set stays)
+  void tick_comfort_send(uint32_t now);
+  int comfort_send_start(uint32_t now);        // 1 started; 0 nothing to send; -1 failed (logged)
+  void comfort_send_end(uint32_t now);         // the job ended: log, free, next try
+  void comfort_send_free();
+  bool comfort_send_blocked() const;           // a voice job, SAY or push, or an update starting
+  // The screen picture (Mike, 2026-12-15)
+  enum FileKind : uint8_t { kFileNone = 0, kFileComfort = 1, kFileShot = 2 };
+  enum ShotPhase : uint8_t { kShotIdle = 0, kShotDraw = 1, kShotSend = 2, kShotSendErr = 3 };
+  void shot_take(uint16_t id, uint32_t now);   // a request: queued, unless a repeat
+  void tick_shot(uint32_t now);
+  void shot_begin(uint16_t id, bool automatic, bool retry, uint32_t now);  // memory, then the first part (or err "nomem")
+  void shot_auto_change(bool first, uint32_t now);  // downstairs changed (or was first heard): a picture due
+  void shot_auto_tick(uint32_t now);           // an automatic picture due: spacing, caps, link, then start
+  void shot_auto_failed(bool retry, uint32_t now);  // one try more in kShotAutoRetryMs, unless it was that
+  void shot_part_begin(uint32_t now);          // the next part from shot_y (or err "toomany")
+  void shot_draw(uint32_t now);                // up to kShotBandsPerTick bands
+  void shot_part_send(uint32_t now);
+  void shot_send_err(const char *word, uint32_t now);
+  void shot_upload(int chunks, size_t len, uint32_t now);  // frec holds the payload: the FileTx starts
+  bool shot_rec_reset();                       // frec cleared for the next payload (same memory)
+  void shot_stop(const char *why, uint32_t now);  // cancel the upload, free, end (logged)
+  void shot_end(uint32_t now);                 // free everything; the job is over
+  static bool shot_row(void *ctx, int y, const uint16_t *px);  // Platform::screen_rows' row callback
   struct Peer {
     bool known = false;
     bool no_signal = false;
@@ -703,6 +912,8 @@ class Controller : public CalendarSource {
   bool mail_wake_ = false;  // new mail woke the screen (downstairs), for touch_wake_ms
   uint32_t mail_wake_at_ = 0;
   bool clean_screen_ = false;
+  uint16_t light_id_ = 0, light_seq_ = 0;  // tap_light: the last tap's id, and its frame while it waits for its ACK
+  uint32_t light_at_ = 0;
   uint16_t next_knock_ = 1;
   uint16_t bell_shakes_ = 0;
   bool ring_alert_ = false;  // an incoming ring not yet answered

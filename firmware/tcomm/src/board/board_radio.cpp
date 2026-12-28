@@ -379,6 +379,11 @@ static void print_mac(const char *label, const uint8_t *m) {
   else Serial.printf(" %s %02x:%02x:%02x:%02x:%02x:%02x", label, m[0], m[1], m[2], m[3], m[4], m[5]);
 }
 
+// Voice frames upstairs has queued (or dropped) to pass on for downstairs, since start-up. The
+// controller watches it so a comfort.csv copy keeps off the air while a relayed recording is under way
+// (review fix, 2026-12-10). Written by the Wi-Fi task only; a 32-bit read is whole on the ESP32.
+uint32_t radio_voice_relayed() { return g_voice.relay_in + g_voice.relay_full; }
+
 void radio_report() {
   uint8_t mine[6] = {};
   esp_read_mac(mine, ESP_MAC_WIFI_STA);
@@ -439,6 +444,7 @@ int radio_own_floor() { return -1; }
 bool radio_begin() { return false; }
 void radio_send(uint8_t, const uint8_t *, size_t) {}
 bool radio_send_voice(uint8_t, const uint8_t *, size_t) { return false; }
+uint32_t radio_voice_relayed() { return 0; }
 void radio_reach(int, int, bool) { Serial.println("reach: radio off in this build"); }
 bool radio_poll(uint8_t *, size_t *) { return false; }
 void radio_report() { Serial.println("radio: off in this build (bash tools/fw.sh radio turns it on)"); }

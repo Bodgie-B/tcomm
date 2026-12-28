@@ -48,6 +48,9 @@ bool screensaver_start(uint32_t seed);     // now, whatever the idle time
 void screensaver_stop();                   // now, no reveal (LVGL repaints the main screen)
 void screensaver_touch(int x, int y);      // what a touch at (x, y) does: the reveal
 bool screensaver_running();
+// A touch's reveal is under way (the circle growing over the scene while the screen is handed back to
+// LVGL). The off-screen picture of the main screen (ui_capture.h) waits until it is over.
+bool screensaver_revealing();
 void screensaver_doorbell();               // the hiker's reaction and the chip's pulse (no chime)
 
 // Test settings from serial; not saved, back to the defaults at each start-up.

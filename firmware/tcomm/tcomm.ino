@@ -27,6 +27,7 @@
 #include "src/gfx/canvas.h"
 #include "src/ui/art.h"
 #include "src/ui/ss_host.h"
+#include "src/ui/ui_capture.h"
 #include "src/ui/ui.h"
 #include "src/ws/gt911/gt911.h"
 #include "src/ws/i2c/i2c.h"
@@ -152,6 +153,12 @@ class PanelPlatform : public board::DevicePlatform {
       lvgl_port_unlock();
     }
     board::DevicePlatform::play(s, volume);
+  }
+  // The upstairs screen as a picture for Mike's phone (Mike, 2026-12-15): rows of the main screen drawn
+  // off-screen into the controller's band (ui_capture.h). From the controller's tick, LVGL lock held.
+  int screen_rows(int y0, int n, uint16_t *band, int band_rows, bool (*row)(void *, int, const uint16_t *), void *ctx,
+                  uint8_t &flags) override {
+    return ui::main_screen_rows(y0, n, band, band_rows, row, ctx, &flags);
   }
   void toggle_strip_drawing() override {
     if (g_strips) strip_scratch_off();
@@ -831,6 +838,10 @@ static void command(char *s) {
     Serial.println("nomail (tap this panel's no-mail badge, quiet) | nomail other or nomail ack (the other floor taps theirs, as if by radio)");
     Serial.println("comfort (answers here and the last 5 lines of comfort.csv) | comfort 0-4 (the tenant taps MUCH TOO HOT, TOO WARM, "
                    "JUST RIGHT, TOO COOL, MUCH TOO COLD; downstairs only) | comfort remove N (answer N marked removed, as the chart's REMOVE)");
+    Serial.println("comfortsend (upstairs: comfort.csv to the Pi now over the voice link, as it goes by itself a minute after "
+                   "each answer; the log says how it went)");
+    Serial.println("shotsend (upstairs: a picture of the main screen to the Pi now over the voice link, as a phone's request "
+                   "does; drawn off-screen, the panel doesn't wake; the log says how it went)");
     Serial.println("req (the arrows held) | req send 0-3 (the tenant sends urgent heat, mild heat, mild cooling, urgent cooling; "
                    "downstairs only) | req tap (a tap on the arrows) | req acted (a tap on Action taken)");
     Serial.println("note (both floors' tile messages, and the minutes left) | note <text> (this panel's floor's message, 4 hours) | note clear (take it away)");
@@ -977,6 +988,16 @@ static void command(char *s) {
   else if (!strcmp(s, "nomail")) Serial.println(g_ctrl.tap_nomail() ? "nomail: tapped" : "nomail: nothing marked to acknowledge");
   else if (!strcmp(s, "nomail other") || !strcmp(s, "nomail ack")) nomail_from_other_floor();
   else if (!strcmp(s, "comfort")) comfort_report();
+  else if (!strcmp(s, "comfortsend")) {  // Mike, 2026-12-10: the Pi's copy of comfort.csv, now
+    char b[160];
+    g_ctrl.comfort_send_now(b, sizeof b);
+    Serial.println(b);
+  }
+  else if (!strcmp(s, "shotsend")) {  // Mike, 2026-12-15: the upstairs screen to the Pi, as the phone asks for it
+    char b[160];
+    g_ctrl.shot_now(b, sizeof b);
+    Serial.println(b);
+  }
   else if (cmd_int(s, "comfort remove", v) && v >= 0) {  // Mike, 2026-11-06: the chart's REMOVE, by number
     Serial.printf("comfort remove %d: %s\n", v, g_ctrl.comfort_remove((uint32_t)v) ? "taken" : "not taken (upstairs, or no such answer)");
   }

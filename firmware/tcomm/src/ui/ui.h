@@ -37,6 +37,7 @@ class Actions {
   // status opens. A default body, so a build without it still links.
   virtual void choose_sub(tc::Sub s) { (void)s; }
   virtual void tap_bell() = 0;
+  virtual void tap_light() {}  // the kitchen light's button, upstairs only (Mike, 2026-12-27)
   virtual void tap_dog() = 0;
   virtual void tap_mail() = 0;
   virtual void tap_nomail() = 0;  // the no-mail badge, left of the mail badge (Mike, 2026-11-18)

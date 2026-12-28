@@ -12,6 +12,13 @@
 // Everything on the plot is placed through the view being shown (s.view); the whole chart is just
 // the widest view.
 //
+// The outline (Mike, 2026-12-10): a dashed outline predicting the edges of comfort, refitted from the
+// answers (comfort_fit.h) each time they are loaded, a chip is chosen or an answer is removed.
+// Top and right edges are red, left and bottom blue; a firm edge (three or more complaints on its
+// side) is drawn solid in colour, a guess (fewer, borrowed from ALL, or contradicting) fainter. It
+// lies over the zones, grid and curves and under the dots and the "now" marker. The polylines are
+// kept in chart units and placed through the view each frame, so they follow the zoom.
+//
 // Memory: the file is read when the chart opens, parsed into a block of points (PSRAM on the
 // panel), and the file's own buffer is freed at once. The points go when the sheet closes, however
 // it closes (a tick notices). No picture of the plot is kept: it's drawn straight from the points
@@ -21,6 +28,7 @@
 #include <ctype.h>
 #include <stdio.h>
 #include "../core/comfort_chart.h"
+#include "../core/comfort_fit.h"
 #include "ui_internal.h"
 
 namespace ui {
@@ -91,6 +99,8 @@ struct State {
   RhLine *rh = nullptr;  // the curves for the view shown (4 KB, PSRAM on the panel); gone when the chart closes
   int rh_n = 0;
   bool rh_ok = false;    // they match the view and the steps
+  tc::ComfortOutline outline;  // the predicted edges for the chip shown (about 0.6 KB)
+  bool outline_ok = false;     // there is something to draw
 };
 State s;
 
@@ -158,6 +168,7 @@ void free_points() {
   s.rh = nullptr;
   s.rh_n = 0;
   s.rh_ok = false;
+  s.outline_ok = false;
 }
 
 // Where a temperature and a moisture fall on the plot in the view shown. With the whole chart
@@ -178,6 +189,14 @@ void place_all() {
     s.xy[2 * i] = (int16_t)lroundf(px_of(s.pts[i].t / 10.0f));
     s.xy[2 * i + 1] = (int16_t)lroundf(py_of(s.gr[i]));
   }
+}
+
+// Fits the outline to the answers for the chip chosen. Cheap: a sort of the answers, twice or four times.
+void refit() {
+  s.outline_ok = false;
+  if (!s.pts || s.n <= 0) return;
+  ComfortFit f = comfort_fit(s.pts, s.n, s.chip);
+  s.outline_ok = comfort_outline(f, s.outline);
 }
 
 void load_points() {
@@ -203,6 +222,7 @@ void load_points() {
         s.gr[i] = on ? g : -1;
       }
       place_all();
+      refit();
     } else {
       s.err = true;
     }
@@ -316,6 +336,64 @@ void plot_line(lv_draw_ctx_t *dc, float x0, float y0, float x1, float y1, int w,
   }
 }
 
+// The part of a line inside the plot's rectangle, as shares u0..u1 of its length; false when none.
+bool plot_clip_span(float x0, float y0, float x1, float y1, float &u0, float &u1) {
+  u0 = 0;
+  u1 = 1;
+  float dx = x1 - x0, dy = y1 - y0;
+  const float pp[4] = {-dx, dx, -dy, dy}, qq[4] = {x0 - kPL, kPR - x0, y0 - kPT, kPB - y0};
+  for (int i = 0; i < 4; i++) {
+    if (pp[i] == 0) {
+      if (qq[i] < 0) return false;
+      continue;
+    }
+    float r = qq[i] / pp[i];
+    if (pp[i] < 0) {
+      if (r > u1) return false;
+      if (r > u0) u0 = r;
+    } else {
+      if (r < u0) return false;
+      if (r < u1) u1 = r;
+    }
+  }
+  return u1 > u0;
+}
+
+// LVGL 8's dash only works on horizontal and vertical lines, so the dashes are cut here: a polyline
+// of screen points drawn as dashes and gaps, the pattern carried across the joins. Only the part
+// inside the plot is walked (the pattern still advances over the part outside, so the dashes stay
+// put as the view moves a little).
+constexpr float kDash = 8, kGap = 6;
+void dashed_polyline(lv_draw_ctx_t *dc, const float *px, const float *py, int n, int w, Color c, lv_opa_t opa) {
+  float carry = 0;  // how far into the dash-and-gap pattern the line has gone
+  const float period = kDash + kGap;
+  for (int i = 1; i < n; i++) {
+    float x0 = px[i - 1], y0 = py[i - 1], x1 = px[i], y1 = py[i];
+    float len = hypotf(x1 - x0, y1 - y0);
+    if (len < 0.01f) continue;
+    float u0, u1;
+    bool in = plot_clip_span(x0, y0, x1, y1, u0, u1);
+    float at = in ? u0 * len : len, stop = in ? u1 * len : len;
+    // the pattern's position where the visible part begins
+    float pos = fmodf(carry + at, period);
+    while (in && at < stop) {
+      float seg;
+      if (pos < kDash) {
+        seg = kDash - pos;
+        if (at + seg > stop) seg = stop - at;
+        float f0 = at / len, f1 = (at + seg) / len;
+        plot_line(dc, x0 + (x1 - x0) * f0, y0 + (y1 - y0) * f0, x0 + (x1 - x0) * f1, y0 + (y1 - y0) * f1, w, c, opa);
+      } else {
+        seg = period - pos;
+        if (at + seg > stop) seg = stop - at;
+      }
+      at += seg;
+      pos = fmodf(pos + seg, period);
+    }
+    carry = fmodf(carry + len, period);
+  }
+}
+
 enum Anchor { kLeft, kCenter, kRight };
 // Text with its vertical middle at cy; x is its left, middle or right.
 void text(lv_draw_ctx_t *dc, const lv_font_t *f, Color c, float x, float cy, const char *t, Anchor an,
@@ -423,6 +501,34 @@ void zone_names(lv_draw_ctx_t *dc, const Pal &p) {
     last_y = y;
     have = true;
   }
+}
+
+// The outline's colours: the dots' reds and blues are darker or paler, so these are the plain red
+// and blue of the reference overlay on the cream sheet, a little lighter on the dark one.
+Color outline_color(bool warm_side) {
+  if (g_mode == Mode::Night) return warm_side ? hex(0xE8564A) : hex(0x6A98F4);
+  return warm_side ? hex(0xC81E1E) : hex(0x1E50C8);
+}
+
+// One edge of the outline through the view being shown. A firm edge is solid colour, 2 px wide; a
+// guess is the same width at about half strength.
+void outline_edge(lv_draw_ctx_t *dc, const tc::OutlineEdge &e, bool warm_side) {
+  if (e.n < 2) return;
+  float x[tc::kOutlineMaxPts], y[tc::kOutlineMaxPts];
+  for (int i = 0; i < e.n; i++) {
+    x[i] = px_of(e.t[i]);
+    y[i] = py_of(e.g[i]);
+  }
+  dashed_polyline(dc, x, y, e.n, 2, outline_color(warm_side), e.strength == tc::kFitStrong ? LV_OPA_COVER : LV_OPA_50);
+}
+
+// The whole outline: top and right red, left and bottom blue (Mike, 2026-12-10).
+void outline_draw(lv_draw_ctx_t *dc) {
+  if (!s.outline_ok) return;
+  outline_edge(dc, s.outline.left, false);
+  outline_edge(dc, s.outline.bottom, false);
+  outline_edge(dc, s.outline.top, true);
+  outline_edge(dc, s.outline.right, true);
 }
 
 // How strongly a labelled value shows while the view glides from one set of steps to another. A
@@ -676,6 +782,7 @@ void draw_card(lv_event_t *e) {
     zone_outline(dc, p, true);
     rh_curves(dc, p);
     zone_names(dc, p);
+    outline_draw(dc);  // over the zones, grid and curves; the dots go over it
   }
   // The dots, oldest first so the newest lie on top; the counts come from the same pass.
   for (int i = 0; i < s.n; i++) {
@@ -923,6 +1030,8 @@ void remove_clicked(lv_event_t *) {
   if (gone) s.pts[s.pick].removed = true;
   hide_callout();
   if (!gone) return;
+  refit();  // one answer fewer: the edges may move
+  mark_view();
   mark_counts();
   // The dots that are left may take up less room: glide to them (Mike, 2026-11-18).
   if (s.phase == kHold) return;  // still on the opening hold: its zoom goes to the dots that are left
@@ -1035,7 +1144,8 @@ void chip_clicked(lv_event_t *e) {
   s.chip = i;
   hide_callout();  // its dot may not be drawn any more
   style_chips();
-  mark_view();     // other dots
+  refit();         // the outline for this part of the day
+  mark_view();     // other dots and another outline
   mark_counts();
   // Glide to the dots of this part of the day, with no hold (Mike, 2026-11-18). A chip tapped
   // during the opening hold ends the hold.

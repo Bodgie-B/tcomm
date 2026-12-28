@@ -1188,6 +1188,43 @@ uint32_t calendar_last_number(const char *name) {
   return v;
 }
 
+// Part of a file (Mike, 2026-12-10: comfort.csv to the Pi): a seek and one read, so a file that grows
+// for years is never held whole.
+size_t calendar_read_part(const char *name, size_t off, uint8_t *out, size_t n, size_t &size) {
+  size = 0;
+  if (!name) return 0;
+  char p[48], t[48];
+  cal_path(p, sizeof(p), name);
+  cal_path(t, sizeof(t), name, true);
+  size_t got = 0, total = 0;
+  with_fallback(false, name, [&](fs::FS &fs) -> int {
+    recover_tmp(fs, p, t, is_binary_name(name));
+    File f = fs.open(p, "r");
+    if (!f) return fs.exists(kDir) ? 2 : 1;  // as calendar_read: no such file is an answer
+    const size_t sz = f.size();
+    size_t k = 0;
+    if (out && n && off < sz) {
+      const size_t want = sz - off < n ? sz - off : n;
+      if (!f.seek(off)) {
+        f.close();
+        return 1;
+      }
+      k = f.read(out, want);
+      if (k != want) {
+        f.close();
+        elog("calendar: couldn't read %s", p);
+        return 1;
+      }
+    }
+    f.close();
+    total = sz;
+    got = k;
+    return 0;
+  });
+  size = total;
+  return got;
+}
+
 bool calendar_write(const char *name, const uint8_t *buf, size_t len) {
   char p[48], t[48];
   cal_path(p, sizeof(p), name);

@@ -5,7 +5,10 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <chrono>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -16,10 +19,13 @@
 #include "app/panel_app.h"
 #include "core/civil.h"
 #include "core/comfort_chart.h"
+#include "core/file_send.h"
+#include "core/screen_shot.h"
 #include "core/outside_log.h"
 #include "lvgl.h"
 #include "ui/fonts/fonts.h"
 #include "ui/ui.h"
+#include "ui/ui_capture.h"
 #include "ui/ui_internal.h"  // text_width and B20, to find the own tile's chevron
 
 using namespace tc;
@@ -57,6 +63,11 @@ class SimPlatform : public Platform {
   bool pres = false;  // the presence sensor, as a shot sets it (Mike, 2026-11-11)
   bool presence() override { return pres; }
   uint32_t random32() override { return r = r * 1103515245u + 12345u; }
+  // The main screen drawn off-screen for the phone's picture (Mike, 2026-12-15), as on the panel.
+  int screen_rows(int y0, int n, uint16_t *band, int band_rows, bool (*row)(void *, int, const uint16_t *), void *ctx,
+                  uint8_t &flags) override {
+    return ui::main_screen_rows(y0, n, band, band_rows, row, ctx, &flags);
+  }
   uint8_t *read_file(const char *name, size_t &len) override { return files.read(*this, name, len); }
   void write_file(const char *name, uint8_t *buf, size_t len) override { files.write(*this, name, buf, len); }
   // The SD card's append and edit, in memory (comfort.csv). Mike, 2026-11-06: the chart's REMOVE marks
@@ -582,6 +593,166 @@ static void check(bool ok, const char *what) {
   if (!ok) g_fails++;
 }
 
+// ---- The upstairs screen picture for the phone (Mike, 2026-12-15) ----
+// The whole path on the PC: the main screen drawn off-screen through the platform's screen_rows, packed
+// with TQ65 into parts the way the controller packs them (a payload space of `chunks` x 237 bytes, the
+// codes after kShotLineMax + the part head, a part ending at the first row that doesn't fit), each part
+// written to sim/out/shot/<scenario>/ as the payload the Pi gets (shot-R-K.tq: TCFILE1 line and body).
+// Then the files are read back, checked (line, CRC, head) and decoded, and the picture must equal the
+// main screen as the simulator draws it (with any sheet hidden), pixel for pixel. screen.rgb and
+// decoded.rgb (800 x 480 RGB888, tools/raw2png.py) are written beside the parts.
+struct ShotRun {
+  int parts = 0;
+  long bytes = 0;
+  double ms = 0;          // in screen_rows
+  uint8_t flags = 0;      // OR of every part's flags
+  std::vector<size_t> sizes;
+};
+static bool shot_take_row(void *ctx, int, const uint16_t *px) {
+  Tq65Enc *e = static_cast<Tq65Enc *>(ctx);
+  if (!e->room()) return false;
+  e->feed_row(px);
+  return true;
+}
+static void write_rgb888(const std::string &path, const uint16_t *px) {
+  FILE *f = std::fopen(path.c_str(), "wb");
+  if (!f) return;
+  for (int i = 0; i < 800 * 480; i++) {
+    uint16_t v = px[i];
+    uint8_t r = (v >> 11) & 0x1F, g = (v >> 5) & 0x3F, b = v & 0x1F;
+    uint8_t rgb[3] = {(uint8_t)(r << 3 | r >> 2), (uint8_t)(g << 2 | g >> 4), (uint8_t)(b << 3 | b >> 2)};
+    std::fwrite(rgb, 1, 3, f);
+  }
+  std::fclose(f);
+}
+// The parts, as the controller would send them, into dir. False if screen_rows failed or too many parts.
+static bool shot_parts(const std::string &dir, uint16_t id, int chunks, ShotRun &run) {
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const size_t cap = (size_t)chunks * kVoiceChunkBytes;
+  std::vector<uint8_t> area(cap);
+  static uint16_t band[800 * 16], prev[800];
+  int y = 0;
+  for (int k = 1; y < kShotH; k++) {
+    if (k > kShotMaxParts) return false;
+    Tq65Enc enc;
+    enc.begin(area.data() + kShotLineMax + kShotPartHead, cap - kShotLineMax - kShotPartHead, kShotW, prev);
+    const int y0 = y;
+    uint8_t flags = 0;
+    for (;;) {
+      const int want = kShotH - y < 16 ? kShotH - y : 16;
+      const auto t0 = std::chrono::steady_clock::now();
+      const int got = g_h->host.screen_rows(y, want, band, 16, shot_take_row, &enc, flags);
+      run.ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      if (got < 0) return false;
+      y += got;
+      if (got < want || y >= kShotH) break;
+    }
+    if (y == y0) return false;  // not even one row fits a part
+    if (y >= kShotH) flags |= kShotLast;
+    ShotPart p = {(uint16_t)kShotW, (uint16_t)kShotH, (uint16_t)y0, (uint16_t)(y - y0), id, (uint8_t)k, flags};
+    const size_t len = shot_payload_finish(area.data(), cap, p, enc.used());
+    if (!len) return false;
+    char name[kFileNameMax + 1];
+    shot_part_name(name, sizeof(name), id, k);
+    FILE *f = std::fopen((dir + "/" + name).c_str(), "wb");
+    if (!f) return false;
+    std::fwrite(area.data(), 1, len, f);
+    std::fclose(f);
+    run.parts = k;
+    run.bytes += (long)len;
+    run.flags |= flags;
+    run.sizes.push_back(len);
+  }
+  return true;
+}
+// Reads the parts back as the Pi would and decodes them into pic (800 x 480). False on any fault.
+static bool shot_decode(const std::string &dir, uint16_t id, int parts, uint16_t *pic) {
+  int next = 0;
+  for (int k = 1; k <= parts; k++) {
+    char name[kFileNameMax + 1];
+    shot_part_name(name, sizeof(name), id, k);
+    FILE *f = std::fopen((dir + "/" + name).c_str(), "rb");
+    if (!f) return false;
+    std::vector<uint8_t> d;
+    for (int c; (c = std::fgetc(f)) != EOF;) d.push_back((uint8_t)c);
+    std::fclose(f);
+    size_t nl = 0;
+    while (nl < d.size() && d[nl] != '\n') nl++;
+    if (nl >= d.size()) return false;
+    char fname[64];
+    unsigned long blen = 0;
+    char crc_hex[16];
+    std::string line(d.begin(), d.begin() + (long)nl);
+    if (std::sscanf(line.c_str(), "TCFILE1 %63s %lu %15s", fname, &blen, crc_hex) != 3) return false;
+    const uint8_t *body = d.data() + nl + 1;
+    if (std::strcmp(fname, name) || blen != d.size() - nl - 1 || blen < kShotPartHead) return false;
+    char want_crc[16];
+    std::snprintf(want_crc, sizeof(want_crc), "%08lx", (unsigned long)crc32_ieee(body, blen));
+    if (std::strcmp(crc_hex, want_crc)) return false;
+    const auto u16 = [body](int o) { return (int)(body[o] | body[o + 1] << 8); };
+    const int y0 = u16(8), rows = u16(10);
+    const bool last = body[15] & kShotLast;
+    if (body[0] != 'T' || body[1] != 'Q' || body[2] != 1 || body[3] != 1 || u16(4) != kShotW || u16(6) != kShotH ||
+        u16(12) != id || body[14] != k || y0 != next || rows < 1 || y0 + rows > kShotH || last != (k == parts))
+      return false;
+    if (!tq65_decode(body + kShotPartHead, blen - kShotPartHead, kShotW, (uint16_t)rows, pic + (size_t)y0 * kShotW))
+      return false;
+    next = y0 + rows;
+  }
+  return next == kShotH;
+}
+// The main screen as the simulator's own redraw shows it, the sheet hidden; then everything back.
+static void main_screen_now(uint16_t *out) {
+  lv_obj_t *sh = ui::detail::g_sheet_root;
+  const bool hide = sh && !lv_obj_has_flag(sh, LV_OBJ_FLAG_HIDDEN);
+  if (hide) lv_obj_add_flag(sh, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_invalidate(lv_scr_act());
+  lv_refr_now(nullptr);
+  for (int i = 0; i < 800 * 480; i++) out[i] = g_fb[i].full;
+  if (hide) lv_obj_clear_flag(sh, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_invalidate(lv_scr_act());
+  lv_refr_now(nullptr);
+}
+// One scenario: the picture in parts, the panel's own picture untouched, and the parts decoding to the
+// main screen exactly. sheet: a sheet is open (left out, flag bit1).
+static void shot_check(const char *scenario, uint16_t id, int chunks, bool sheet) {
+  const std::string dir = g_out + "/shot/" + scenario;
+  static uint16_t before[800 * 480], want[800 * 480], got[800 * 480];
+  lv_refr_now(nullptr);  // whatever was waiting goes to the screen first
+  for (int i = 0; i < 800 * 480; i++) before[i] = g_fb[i].full;
+  lv_disp_t *d = lv_disp_get_default();
+  const uint16_t inv_before = d->inv_p;
+  const bool paused_before = d->refr_timer->paused;
+  ShotRun run;
+  const bool made = shot_parts(dir, id, chunks, run);
+  long changed = 0;
+  for (int i = 0; i < 800 * 480; i++) changed += before[i] != g_fb[i].full;
+  check(made, "the picture drawn off-screen and packed into parts");
+  check(changed == 0 && d->inv_p == inv_before && (bool)d->refr_timer->paused == paused_before,
+        "the screen itself untouched (no pixel, no redraw mark, the redraw timer as it was)");
+  check(((run.flags & kShotSheet) != 0) == sheet, sheet ? "flag bit1: a sheet was open and left out" : "no sheet flag");
+  check(!sheet || (ui::detail::g_sheet_root && !lv_obj_has_flag(ui::detail::g_sheet_root, LV_OBJ_FLAG_HIDDEN)),
+        "the sheet still showing afterwards");
+  main_screen_now(want);
+  const bool decoded = made && shot_decode(dir, id, run.parts, got);
+  long diff = 0;
+  for (int i = 0; i < 800 * 480 && decoded; i++) diff += got[i] != want[i];
+  check(decoded, "the parts read back: TCFILE1 lines, CRCs, heads in order, TQ65 decodes");
+  check(decoded && diff == 0, "the picture equals the main screen pixel for pixel");
+  if (sheet) {
+    long shown = 0;  // the screen as it shows, sheet and all, is not the picture
+    for (int i = 0; i < 800 * 480 && decoded; i++) shown += got[i] != before[i];
+    check(decoded && shown > 800 * 480 / 4, "and not the sheet the screen shows");
+  }
+  write_rgb888(dir + "/screen.rgb", want);
+  if (decoded) write_rgb888(dir + "/decoded.rgb", got);
+  std::string sizes;
+  for (size_t s : run.sizes) sizes += (sizes.empty() ? "" : ", ") + std::to_string(s);
+  std::printf("  shot %s: %d part%s (%s bytes), %ld in all, %.1f ms in screen_rows on this PC, flags 0x%02x\n", scenario,
+              run.parts, run.parts == 1 ? "" : "s", sizes.c_str(), run.bytes, run.ms, run.flags);
+}
+
 static uint32_t event_named(const char *title, bool repeating = false) {
   const EventStore &s = g_h->panel.events();
   for (int i = 0; i < s.count(); i++)
@@ -612,6 +783,29 @@ static int check_trimmed_fonts() {
     has(&font_jost_800_36, c, "font_jost_800_36");
   }
   return missing;
+}
+
+// The upstairs screen picture for the phone (Mike, 2026-12-15): the screensaver off (the simulator
+// never runs it), a sheet open, the doorbell banner up, and parts as small as the 64-chunk fallback.
+static void shot_scenarios(const Setup &base) {
+  std::printf("screen picture (TCOMM_SIM_SHOT, sim/out/shot):\n");
+  Setup s = base;
+  s.me = Floor::Upstairs;
+  s.peer = Status::Open;
+  start(s);
+  g_h->app.set_note("Back by 6", 4 * 3600);
+  pump(400);
+  shot_check("main", 101, kVoiceMaxChunks, false);
+  shot_check("main_64_chunks", 102, 64, false);
+  start(s);
+  ui::open_sheet(ui::Sheet::Settings);
+  pump(400);
+  shot_check("settings_open", 103, kVoiceMaxChunks, true);
+  start(s);
+  g_h->demo.peer_ring();
+  pump(500);
+  shot_check("doorbell_banner", 104, kVoiceMaxChunks, false);
+  std::printf("screen picture: %d failed\n", g_fails);
 }
 
 int main(int argc, char **argv) {
@@ -658,6 +852,83 @@ int main(int argc, char **argv) {
   Setup p6{5, at(2026, 10, 12, 19, 25, EDT), EDT, Floor::Downstairs, Status::Open, at(2026, 10, 12, 18, 40, EDT),
            Status::Busy, at(2026, 10, 12, 18, 55, EDT), 650, 480, 700, 420, Dog::Copper, 540, 63, Forecast::CloudSun,
            "Showery, bright"};
+
+  // Mike's real answers (2026-12-10): TCOMM_SIM_COMFORT=<a copy of comfort.csv> draws the chart from
+  // them, ALL and each part of the day, into the output folder, and stops there.
+  if (const char *path = std::getenv("TCOMM_SIM_COMFORT")) {
+    FILE *fp = std::fopen(path, "rb");
+    if (!fp) { std::printf("can't open %s\n", path); return 1; }
+    std::vector<uint8_t> data;
+    for (int c; (c = std::fgetc(fp)) != EOF;) data.push_back((uint8_t)c);
+    std::fclose(fp);
+    uint32_t lines = 0;
+    for (uint8_t c : data) lines += c == '\n';
+    Setup real = p4;
+    real.now = at(2026, 12, 10, 12, 0, EST);
+    real.off = EST;
+    real.my_t = 688;   // downstairs at 10 AM today, from the Pi's room log
+    real.my_h = 451;
+    start(real);
+    g_h->host.files.files["comfort.csv"] = data;
+    g_h->panel.set_comfort_count(lines ? lines - 1 : 0);
+    const char *names[5] = {"real_chart_all", "real_chart_night", "real_chart_morning", "real_chart_midday", "real_chart_evening"};
+    ui::open_sheet(ui::Sheet::Chart);
+    chart_settle(true);
+    capture(names[0]);
+    for (int i = 1; i < 5; i++) {
+      tap(chart_chip_x(i), 37);
+      chart_settle();
+      capture(names[i]);
+    }
+    std::printf("real comfort chart: %u answers drawn\n", lines ? lines - 1 : 0);
+    return 0;
+  }
+  // TCOMM_SIM_SHOT=1: only the screen picture's checks (they also run at the end of a full run).
+  if (std::getenv("TCOMM_SIM_SHOT")) {
+    shot_scenarios(p4);
+    return g_fails ? 1 : 0;
+  }
+
+  // The kitchen light's button and the narrower doorbell upstairs (Mike, 2026-12-27).
+  // TCOMM_SIM_LIGHT=1: only these.
+  auto light_scenarios = [&]() {
+    Setup u = p4;
+    u.me = Floor::Upstairs;
+    start(u); capture("97_light_button_day");
+    g_touch = {751, 420}; g_pressed = true; pump(200); capture("98_light_button_pressed");
+    g_pressed = false; pump(300);
+    Setup uo = u;
+    uo.peer = Status::Open;
+    start(uo); g_h->panel.tap_bell(); pump(300); capture("light_bell_delivered");
+    const struct { Status st; Sub sub; const char *name; } kWords[] = {
+        {Status::Private, Sub::None, "light_words_do_not_disturb"}, {Status::Busy, Sub::PreferNo, "light_words_only_if_needed"},
+        {Status::Open, Sub::Free, "light_words_come_on_in"}, {Status::Open, Sub::Quiet, "light_words_come_in_quietly"}};
+    for (const auto &k : kWords) {
+      Setup s = u;
+      s.peer = k.st;
+      start(s);
+      if (k.sub != Sub::None) g_h->demo.peer().choose_sub(k.sub);
+      pump(600);
+      capture(k.name);
+    }
+    // A phrase with a line under it, and the longest line.
+    Setup o = u;
+    o.peer = Status::Busy;
+    start(o); g_h->demo.peer().choose_sub(Sub::PreferNo); pump(600);
+    g_h->panel.tap_bell(); pump(300); capture("light_words_and_delivered");
+    start(uo); g_h->demo.peer_ring(); pump(130000); capture("light_bell_missed");
+    Setup n = p1;
+    n.me = Floor::Upstairs;
+    start(n); capture("99_light_button_night");
+    Setup g = p5;
+    g.me = Floor::Upstairs;
+    start(g); capture("light_button_golden");
+    start(p4); capture("light_downstairs_unchanged");
+  };
+  if (std::getenv("TCOMM_SIM_LIGHT")) {
+    light_scenarios();
+    return 0;
+  }
 
   start(p1); capture("01_p1_night");
   start(p2); capture("02_p2_dawn");
@@ -1839,5 +2110,7 @@ int main(int argc, char **argv) {
     capture("sub_g_doorbell_do_not_disturb_night");
     std::printf("substatus: %d failed\n", g_fails);
   }
+  light_scenarios();
+  shot_scenarios(p4);
   return 0;
 }

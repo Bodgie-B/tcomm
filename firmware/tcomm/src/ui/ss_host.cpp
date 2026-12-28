@@ -804,6 +804,8 @@ void screensaver_set_frame_buffer(void *fb) { g_fb = fb; }
 
 bool screensaver_running() { return g_app != nullptr; }
 
+bool screensaver_revealing() { return g_rv.on; }
+
 bool screensaver_start(uint32_t seed) {
   if (g_app || !g_fb) return false;
   if (!g_in_ready) {   // before the first service call: a clear day

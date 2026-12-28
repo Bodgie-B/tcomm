@@ -152,29 +152,44 @@ void outside_tile(Canvas &c, tc::Mode m) {
 // The doorbell's outline: radius 125 on top (a half circle over the 250 px width), 24 below. A
 // rounded rectangle can't do this (its radius is capped at half the height), so it's two shapes,
 // each clipped to its half.
-static void arch(Canvas &c, float inset, Color col) {
-  const float W = (float)kSideW, H = (float)kFloorH;
-  RRect upper{0, 0, W, 125, 0, 0, 0, 0}, lower{0, 125, W, H, 0, 0, 0, 0};
+// W: the tile's width; the half circle on top spans it.
+static void arch(Canvas &c, float inset, Color col, float W) {
+  const float H = (float)kFloorH, R = W / 2;
+  RRect upper{0, 0, W, R, 0, 0, 0, 0}, lower{0, R, W, H, 0, 0, 0, 0};
   c.set_clip(&upper);
-  c.fill_circle(125, 125, 125 - inset, col);
+  c.fill_circle(R, R, R - inset, col);
   c.set_clip(&lower);
   c.fill_rrect(RRect{inset, -100, W - inset, H - inset, 0, 0, 24 - inset, 24 - inset}, col);
   c.set_clip(nullptr);
 }
 
-void bell_tile(Canvas &c, tc::Mode m, bool pressed) {
+void bell_tile(Canvas &c, tc::Mode m, bool pressed, int w) {
+  const float W = (float)w;
   const theme::Palette &pal = theme::palette(m);
   c.clear(pal.doorbell, 0);
   if (pressed) {  // brief 10.1: gold outline on the doorbell when pressed
-    arch(c, 0, pal.gold);
-    arch(c, 5, pal.doorbell);
+    arch(c, 0, pal.gold, W);
+    arch(c, 5, pal.doorbell, W);
   } else {
-    arch(c, 0, pal.doorbell);
+    arch(c, 0, pal.doorbell, W);
   }
   c.multiply_alpha(0.8f);  // spec section 2: the doorbell's background at 80 percent
   // The ring, solid: a 92 px block at tile (79, 36.5), the ring's centre in it. The bell in it is
   // its own picture (bell).
-  c.ring(125, 82.5f, 44, 36, pal.ring);
+  c.ring(W / 2, 82.5f, 44, 36, pal.ring);
+}
+
+// The kitchen light's bulb (Mike, 2026-12-27): a round glass that narrows to the neck, three rows
+// of screw thread and the tip.
+void bulb(Canvas &c, Color glass, Color base) {
+  c.clear(glass, 0);
+  const float x = kBulbW / 2.0f;
+  c.fill_circle(x, 22, 21, glass);
+  const gfx::Pt neck[] = {{x - 18.6f, 32}, {x + 18.6f, 32}, {x + 10, 46}, {x - 10, 46}};
+  c.fill_polygon(neck, 4, glass);
+  c.line(x - 8, 50.5f, x + 8, 50.5f, 4, base);
+  c.line(x - 8, 56, x + 8, 56, 4, base);
+  c.line(x - 3, 61, x + 3, 61, 4, base);
 }
 
 void bell(Canvas &c, Color col) {

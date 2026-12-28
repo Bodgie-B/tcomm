@@ -62,6 +62,7 @@ struct ArtJob {
   tc::Floor floor = tc::Floor::Upstairs;
   int status = 0;              // a Status, or theme::kNoSignal
   tc::Mode mode = tc::Mode::Day;
+  int w = 0;                   // Bell: the tile's width (narrower upstairs)
   int key = 0;                 // what the interface asked for, to recognise the result
 };
 

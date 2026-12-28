@@ -97,6 +97,9 @@ void save_clock_quality(uint8_t q);
 // calendar_fs_begin: after expander_begin (the card's D3 line is on EXIO4).
 void calendar_fs_begin();
 uint8_t *calendar_read(const char *name, size_t &len);  // a PSRAM buffer to free(), or null
+// Up to n bytes from offset off into out (n 0: only the size); returns the bytes read, and size is the
+// whole file's (0 when there is none). Mike, 2026-12-10: comfort.csv to the Pi, never held whole.
+size_t calendar_read_part(const char *name, size_t off, uint8_t *out, size_t n, size_t &size);
 bool calendar_write(const char *name, const uint8_t *buf, size_t len);
 // The first column of the file's last complete line, as a number (0 if none or not a number); only
 // the file's last few hundred bytes are read. Mike, 2026-11-07: the comfort count's safety net.
@@ -197,6 +200,9 @@ void radio_send(uint8_t to, const uint8_t *data, size_t len);
 // from the mic task, the relay task and the LVGL task. on_recv counts voice frames in as voice_in (no
 // trace) and, on upstairs, queues the ones tc::voice_relay_frame says to pass on for the "vrelay" task.
 bool radio_send_voice(uint8_t to, const uint8_t *data, size_t len);
+// Voice frames upstairs has taken in to relay for downstairs (queued or dropped), since start-up: a
+// comfort.csv copy waits while this moves (review fix, 2026-12-10). 0 on downstairs or with the radio off.
+uint32_t radio_voice_relayed();
 bool radio_poll(uint8_t *out, size_t *len);  // one received frame from a known peer, if any
 void radio_report();  // for serial "radio": counts, and the last frames in and out
 

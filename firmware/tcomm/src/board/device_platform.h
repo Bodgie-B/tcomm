@@ -33,17 +33,20 @@ class DevicePlatform : public tc::Platform {
   void set_csv_field(const char *name, uint32_t n, int column, const char *value) override;
   void *alloc_big(size_t n) override;
   void free_big(void *p) override { free(p); }  // heap_caps memory too
-  // The controller's Store (about 3.7 KB): PSRAM like alloc_big (field fix 2026-11-20). Called while
+  // The controller's Store (about 5.3 KB since the comfort.csv copy, 2026-12-10): PSRAM like alloc_big (field fix 2026-11-20). Called while
   // g_ctrl is constructed, before setup(); ESP-IDF adds PSRAM to the heap before the constructors run.
   void *alloc_state(size_t n) override { return DevicePlatform::alloc_big(n); }
   void free_state(void *p) override { free(p); }
   uint8_t *read_file(const char *name, size_t &len) override;
+  // Part of a file, read from the card (board::calendar_read_part): comfort.csv to the Pi (Mike, 2026-12-10).
+  size_t read_file_part(const char *name, size_t off, uint8_t *out, size_t n, size_t &size) override;
   void write_file(const char *name, uint8_t *buf, size_t len) override;
   uint32_t random32() override;
   void log(const char *line) override;
   // Voice notes (docs/voice-notes/DESIGN.md; piece B): ESP-NOW voice frames (never through the demo
   // loopback), the capture handoff (board_audio.cpp, piece A) and the arrival inbox (NVS, via flush_saves).
   bool radio_send_voice(uint8_t to, const uint8_t *data, size_t len) override;
+  uint32_t voice_relayed() override { return board::radio_voice_relayed(); }
   bool voice_rec_begin(tc::VoiceRec *rec) override { return board::voice_rec_begin(rec); }
   void voice_rec_stop(tc::VoiceRec *rec, tc::VoiceStop why) override { board::voice_rec_stop(rec, why); }
   bool voice_rec_release(tc::VoiceRec *rec) override { return board::voice_rec_release(rec); }
