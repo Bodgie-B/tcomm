@@ -53,8 +53,13 @@ class WebPlatform : public Platform {
   }
   int32_t utc_offset(uint32_t) override { return offset; }
   void radio_send(uint8_t to, const uint8_t *d, size_t n) override {
+    // The page's gateway answers house notices as the real one does, so the kitchen light's button
+    // isn't told it couldn't be reached. The answer goes in at the next step, not from inside a send.
+    Msg m;
+    if (to == kSenderGateway && decode(d, n, m) && m.type == MsgType::Notice) notice_seq = m.seq;
     if (demo) demo->from_panel(to, d, n);
   }
+  uint16_t notice_seq = 0;  // waiting for its answer; 0 for none
   void play(Sound s, uint8_t v) override { play_sound(s, v, ringtone); }
   void set_backlight(uint8_t) override {}
   bool presence() override { return false; }
@@ -121,6 +126,7 @@ class Proxy : public ui::Actions {
   void start_timer(Status s, uint32_t t, Status f) override { g_h->app.start_timer(s, t, f); }
   void choose_sub(Sub s) override { g_h->app.choose_sub(s); }
   void tap_bell() override { g_h->app.tap_bell(); }
+  void tap_light() override { g_h->app.tap_light(); }
   void tap_dog() override { g_h->app.tap_dog(); }
   void tap_mail() override { g_h->app.tap_mail(); }
   void tap_nomail() override { g_h->app.tap_nomail(); }
@@ -171,6 +177,16 @@ static void touch_read(lv_indev_drv_t *, lv_indev_data_t *d) {
 static void step20() {
   Harness &h = *g_h;
   h.host.mono += 20;
+  if (h.host.notice_seq) {
+    Msg k;
+    k.type = MsgType::Ack;
+    k.sender = kSenderGateway;
+    k.u.ack.seq = h.host.notice_seq;
+    k.u.ack.type = (uint8_t)MsgType::Notice;
+    h.host.notice_seq = 0;
+    uint8_t b[16];
+    h.panel.on_radio(b, encode(k, b, sizeof(b)));
+  }
   h.panel.tick();
   h.demo.tick();
   ui::Frame f{&h.panel.view(), &h.panel.settings(), h.panel.own(), h.host.wall(), h.host.offset, h.host.mono, &h.panel};
