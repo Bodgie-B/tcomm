@@ -152,9 +152,14 @@ void outside_tile(Canvas &c, tc::Mode m) {
 // The doorbell's outline: radius 125 on top (a half circle over the 250 px width), 24 below. A
 // rounded rectangle can't do this (its radius is capped at half the height), so it's two shapes,
 // each clipped to its half.
-// W: the tile's width; the half circle on top spans it.
-static void arch(Canvas &c, float inset, Color col, float W) {
-  const float H = (float)kFloorH, R = W / 2;
+// The flat one (H = kBellRowH): its left end is the half circle, about the ring.
+static void arch(Canvas &c, float inset, Color col, float H) {
+  const float W = (float)kSideW, R = W / 2;
+  if (H < kFloorH) {
+    const float a = H / 2 - inset, b = 24 - inset;
+    c.fill_rrect(RRect{inset, inset, W - inset, H - inset, a, b, b, a}, col);
+    return;
+  }
   RRect upper{0, 0, W, R, 0, 0, 0, 0}, lower{0, R, W, H, 0, 0, 0, 0};
   c.set_clip(&upper);
   c.fill_circle(R, R, R - inset, col);
@@ -163,20 +168,21 @@ static void arch(Canvas &c, float inset, Color col, float W) {
   c.set_clip(nullptr);
 }
 
-void bell_tile(Canvas &c, tc::Mode m, bool pressed, int w) {
-  const float W = (float)w;
+void bell_tile(Canvas &c, tc::Mode m, bool pressed, int h) {
+  const float H = (float)h;
   const theme::Palette &pal = theme::palette(m);
   c.clear(pal.doorbell, 0);
   if (pressed) {  // brief 10.1: gold outline on the doorbell when pressed
-    arch(c, 0, pal.gold, W);
-    arch(c, 5, pal.doorbell, W);
+    arch(c, 0, pal.gold, H);
+    arch(c, 5, pal.doorbell, H);
   } else {
-    arch(c, 0, pal.doorbell, W);
+    arch(c, 0, pal.doorbell, H);
   }
   c.multiply_alpha(0.8f);  // spec section 2: the doorbell's background at 80 percent
   // The ring, solid: a 92 px block at tile (79, 36.5), the ring's centre in it. The bell in it is
   // its own picture (bell).
-  c.ring(W / 2, 82.5f, 44, 36, pal.ring);
+  if (h < kFloorH) c.ring(H / 2, H / 2, 37, 31, pal.ring);
+  else c.ring(kSideW / 2, 82.5f, 44, 36, pal.ring);
 }
 
 // The kitchen light's bulb (Mike, 2026-12-27): a round glass that narrows to the neck, three rows
@@ -677,6 +683,10 @@ void cal_icon(Canvas &c, CalIcon i, Color col) {
 // ---------------------------------------------------------------------------------------------
 // The date strip's day icons (Mike, 2026-10-25): drawn in a 44-unit box, their own colours.
 
+// For size (its pixels are canvas.cpp's, at -O2): code is copied into PSRAM in 64 KB pages, and
+// this keeps the firmware under the next one (2026-12-28).
+#pragma GCC push_options
+#pragma GCC optimize("Os")
 void day_icon(Canvas &c, tc::DayIcon icon, float x, float y, float size) {
   const float k = size / 44.0f;
   auto X = [&](float u) { return x + u * k; };
@@ -923,5 +933,6 @@ void day_icon(Canvas &c, tc::DayIcon icon, float x, float y, float size) {
     default: break;
   }
 }
+#pragma GCC pop_options
 
 }  // namespace art

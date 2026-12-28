@@ -37,7 +37,8 @@ class Actions {
   // status opens. A default body, so a build without it still links.
   virtual void choose_sub(tc::Sub s) { (void)s; }
   virtual void tap_bell() = 0;
-  virtual void tap_light() {}  // the kitchen light's button, upstairs only (Mike, 2026-12-27)
+  // The kitchen light's button, upstairs only (Mike, 2026-12-27), or a swatch of its menu: "Red 60".
+  virtual void tap_light(const char *pick = nullptr, int lamp = 0) { (void)pick, (void)lamp; }  // lamp 1: the front patio, 2: the carport (2026-12-28)
   virtual void tap_dog() = 0;
   virtual void tap_mail() = 0;
   virtual void tap_nomail() = 0;  // the no-mail badge, left of the mail badge (Mike, 2026-11-18)
@@ -147,7 +148,7 @@ void set_copy_pause(void (*pause)());
 // For the simulator: open sheets the way a touch would, and scroll the open one's list.
 // Voice: the badge recorder (docs/voice-notes/DESIGN.md 2.2), last so no other value moves. Sub: the
 // substatus menu (Mike, 2026-11-26), after it for the same reason.
-enum class Sheet { None, Status, Timer, Settings, TimeDate, Test, CleanScreen, Ringtone, Zambretti, Screensaver, Comfort, Chart, Note, Outside, Presence, Voice, Sub };
+enum class Sheet { None, Status, Timer, Settings, TimeDate, Test, CleanScreen, Ringtone, Zambretti, Screensaver, Comfort, Chart, Note, Outside, Presence, Voice, Sub, Light };
 void open_sheet(Sheet s, tc::Status timed = tc::Status::Private);
 void scroll_sheet(int y);
 void tap_gear();  // as a tap on the gear (Settings rolls down or up), for testing over serial

@@ -314,6 +314,89 @@ void sub_sheet_closing() {
   g_sub_n = 0;
 }
 
+// ---------------------------------------------------------------------------------------------
+// The kitchen light's colors (Mike, 2026-12-28): a hold on the light button. Five levels of each color;
+// a tap sets the lamp at once and the menu stays, the last tap outlined. One object draws the whole
+// grid, so an open menu costs a few small LVGL objects and a closed one nothing.
+
+namespace {
+
+constexpr int kLgCols = 9, kLgLeft = 60, kLgTop = 28, kLgW = 80, kLgH = 63;
+// The names go to the Pi with the percent; pi5_lights/alert.mjs has the lamp's side of each.
+const struct { char name[8]; uint32_t rgb; } kLights[kLgCols] = {
+    {"Warm", 0xFFC278}, {"Cool", 0xE4F0FF}, {"Red", 0xFF2A1E}, {"Orange", 0xFF8A14}, {"Yellow", 0xFFE02A},
+    {"Green", 0x2ED24A}, {"Blue", 0x2A5CFF}, {"Purple", 0x9A3CFF}, {"Pink", 0xFF5FC0}};
+int g_light_pick = -1, g_light_lamp = 0;
+
+lv_area_t light_cell(const lv_area_t &g, int i) {
+  const int x = g.x1 + kLgLeft + i % kLgCols * kLgW, y = g.y1 + kLgTop + i / kLgCols * kLgH;
+  return {(lv_coord_t)x, (lv_coord_t)y, (lv_coord_t)(x + kLgW - 1), (lv_coord_t)(y + kLgH - 1)};
+}
+
+void light_grid(lv_event_t *e) {
+  lv_obj_t *o = lv_event_get_target(e);
+  lv_area_t g, a;
+  lv_obj_get_coords(o, &g);
+  if (lv_event_get_code(e) == LV_EVENT_CLICKED) {
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_get_act(), &p);
+    const int x = p.x - g.x1 - kLgLeft, y = p.y - g.y1 - kLgTop;
+    if (x < 0 || y < 0 || x >= kLgCols * kLgW || y >= 5 * kLgH) return;
+    if (g_light_pick >= 0) a = light_cell(g, g_light_pick), lv_obj_invalidate_area(o, &a);
+    g_light_pick = y / kLgH * kLgCols + x / kLgW;
+    a = light_cell(g, g_light_pick);
+    lv_obj_invalidate_area(o, &a);
+    char pick[16];
+    snprintf(pick, sizeof(pick), "%s %d", kLights[x / kLgW].name, 100 - y / kLgH * 20);
+    if (g_act) g_act->tap_light(pick, g_light_lamp);
+    return;
+  }
+  lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(e);
+  lv_draw_label_dsc_t t;
+  lv_draw_label_dsc_init(&t);
+  t.font = B18;
+  t.color = C(ink());
+  t.align = LV_TEXT_ALIGN_CENTER;
+  lv_draw_rect_dsc_t d;
+  lv_draw_rect_dsc_init(&d);
+  d.radius = 12;
+  d.border_color = t.color;
+  for (int i = 0; i < 5 * kLgCols; i++) {
+    a = light_cell(g, i);
+    if (i < kLgCols) {
+      lv_area_t n = {a.x1, g.y1, a.x2, a.y1};
+      lv_draw_label(ctx, &t, &n, kLights[i].name, nullptr);
+    }
+    if (i % kLgCols == 0) {
+      char pc[8];
+      snprintf(pc, sizeof(pc), "%d%%", 100 - i / kLgCols * 20);
+      lv_area_t n = {g.x1, (lv_coord_t)(a.y1 + 20), (lv_coord_t)(a.x1 - 1), a.y2};
+      lv_draw_label(ctx, &t, &n, pc, nullptr);
+    }
+    lv_area_increase(&a, -4, -4);
+    d.bg_color = C(scale(hex(kLights[i % kLgCols].rgb), 1.0f - i / kLgCols * 0.16f));
+    d.border_width = i == g_light_pick ? 6 : 0;
+    if (d.border_width) lv_area_increase(&a, 3, 3);
+    lv_draw_rect(ctx, &d, &a);
+  }
+}
+
+}  // namespace
+
+void open_light_sheet(int lamp) {
+  if (lamp >= 0) g_light_lamp = lamp;
+  lv_obj_t *root = new_sheet(Sheet::Light, false);
+  lv_obj_t *bg = box(root, 0, 74, 800, 406, theme::sheet_bg(g_mode), 0);
+  lv_obj_add_flag(bg, LV_OBJ_FLAG_CLICKABLE);
+  label(bg, J30, ink(), 20, 12, g_light_lamp == 2 ? "CARPORT LIGHT" : g_light_lamp ? "PATIO LIGHT" : "KITCHEN LIGHT");
+  button(bg, 648, 8, 136, 48, chip(), ink(), "Done", B22, sub_done, nullptr);
+  g_light_pick = -1;
+  lv_obj_t *g = plain(bg, 8, 62, kLgLeft + kLgCols * kLgW, kLgTop + 5 * kLgH);
+  lv_obj_add_flag(g, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_add_event_cb(g, light_grid, LV_EVENT_DRAW_MAIN, nullptr);
+  lv_obj_add_event_cb(g, light_grid, LV_EVENT_CLICKED, nullptr);
+}
+
 void open_timer_sheet(Status s) {
   lv_obj_t *root = new_sheet(Sheet::Timer, false);
   g_dyn = nullptr;

@@ -126,7 +126,7 @@ class Proxy : public ui::Actions {
   void start_timer(Status s, uint32_t t, Status f) override { g_h->app.start_timer(s, t, f); }
   void choose_sub(Sub s) override { g_h->app.choose_sub(s); }
   void tap_bell() override { g_h->app.tap_bell(); }
-  void tap_light() override { g_h->app.tap_light(); }
+  void tap_light(const char *pick, int lamp) override { g_h->app.tap_light(pick, lamp); }
   void tap_dog() override { g_h->app.tap_dog(); }
   void tap_mail() override { g_h->app.tap_mail(); }
   void tap_nomail() override { g_h->app.tap_nomail(); }

@@ -322,11 +322,14 @@ uint16_t RetryQueue::push(Msg m, uint8_t sender, uint32_t mono_ms) {
   // A NOTICE replaces an unsent one of the same kind and floor, and at most kNoticeQueueMax wait at
   // once (Mike, 2026-11-11): a newer one beyond that is dropped, never queued behind panel traffic.
   const uint8_t key = m.type == MsgType::Note ? m.u.note.floor
-                      : m.type == MsgType::Notice ? (uint8_t)((m.u.notice.kind << 1) | (m.u.notice.floor & 1)) : 0;
+                      : m.type == MsgType::Notice ? (uint8_t)((m.u.notice.kind << 1) | (m.u.notice.floor & 1) | (!memcmp(m.u.notice.text, "PATIO", 5) ? 0x80 : !memcmp(m.u.notice.text, "CARPO", 5) ? 0x40 : 0)) : 0;
+  // The patio's and the carport's light taps (2026-12-28) have keys of their own: one never replaces another.
   if (latest_wins(m.type)) {
     for (auto &s : s_) if (s.used && s.f.type == m.type && s.key == key) { slot = &s; break; }
   }
-  if (!slot && m.type == MsgType::Notice && pending(MsgType::Notice) >= kNoticeQueueMax) return 0;
+  // Two more for the status kind, which is the light buttons: all three lights can be tapped at once.
+  if (!slot && m.type == MsgType::Notice &&
+      pending(MsgType::Notice) >= kNoticeQueueMax + (m.u.notice.kind == (uint8_t)NoticeKind::Status ? 2 : 0)) return 0;
   if (!slot) for (auto &s : s_) if (!s.used) { slot = &s; break; }
   if (!slot) return 0;
   m.sender = sender;

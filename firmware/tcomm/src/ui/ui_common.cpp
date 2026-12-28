@@ -80,8 +80,8 @@ bool ArtSlot::run() {
     case ArtKind::Floor: strips(*j.cv, [&](gfx::Canvas &c) { art::floor_tile(c, j.floor, j.status, j.mode); }); break;
     case ArtKind::Outside: strips(*j.cv, [&](gfx::Canvas &c) { art::outside_tile(c, j.mode); }); break;
     case ArtKind::Bell:
-      strips(*j.cv, [&](gfx::Canvas &c) { art::bell_tile(c, j.mode, false, j.w); });
-      strips(*j.cv2, [&](gfx::Canvas &c) { art::bell_tile(c, j.mode, true, j.w); });
+      strips(*j.cv, [&](gfx::Canvas &c) { art::bell_tile(c, j.mode, false, j.h); });
+      strips(*j.cv2, [&](gfx::Canvas &c) { art::bell_tile(c, j.mode, true, j.h); });
       break;
   }
   g_scratch_users.fetch_sub(1);

@@ -365,7 +365,7 @@ class Controller : public CalendarSource {
   // Upstairs or downstairs rings the other floor. Refused (nothing sent) while the other floor's
   // substatus has its bell off (Mike, 2026-11-26: its DOORBELL shows the words instead).
   void tap_bell();
-  void tap_light();                              // the kitchen light's button (upstairs; Mike, 2026-12-27)
+  void tap_light(const char *pick = nullptr, int lamp = 0);  // a light button (upstairs; Mike, 2026-12-27), or its menu's swatch; lamp 0 kitchen, 1 patio, 2 carport
   bool tap_dog();
   // The mail badge: upstairs marks mail for downstairs, or takes it back; downstairs acknowledges
   // it. False when there was nothing to do (downstairs, with no mail waiting).
@@ -912,8 +912,8 @@ class Controller : public CalendarSource {
   bool mail_wake_ = false;  // new mail woke the screen (downstairs), for touch_wake_ms
   uint32_t mail_wake_at_ = 0;
   bool clean_screen_ = false;
-  uint16_t light_id_ = 0, light_seq_ = 0;  // tap_light: the last tap's id, and its frame while it waits for its ACK
-  uint32_t light_at_ = 0;
+  uint16_t light_id_ = 0, light_seq_[3] = {};  // tap_light: the last tap's id, and each lamp's last frame
+  uint32_t light_at_[3] = {};
   uint16_t next_knock_ = 1;
   uint16_t bell_shakes_ = 0;
   bool ring_alert_ = false;  // an incoming ring not yet answered

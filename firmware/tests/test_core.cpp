@@ -4842,9 +4842,45 @@ static void test_tap_light() {
   p.b.tap_light();
   p.run(500);
   CHECK(notices_of(p, NoticeKind::Status) == 2);
+  // A swatch of its menu (Mike, 2026-12-28): the same notice with the color; quick changes all go.
+  p.a.tap_light("Red 60");
+  p.run(200);
+  p.a.tap_light("Purple 100");
+  p.run(500);
+  m = last_notice(p, NoticeKind::Status);
+  CHECK(notices_of(p, NoticeKind::Status) == 4);
+  CHECK(m && std::string(m->u.notice.text, m->u.notice.text_len) == "KITCHEN LIGHT Purple 100");
+  // The front patio's (Mike, 2026-12-28): its own words, and right after a kitchen tap both go.
+  p.run(1000);
+  p.a.tap_light();
+  p.a.tap_light(nullptr, 2);  // the carport's
+  p.a.tap_light(nullptr, 1);
+  p.run(500);
+  m = last_notice(p, NoticeKind::Status);
+  CHECK(notices_of(p, NoticeKind::Status) == 7);
+  bool carport = false;
+  for (const Msg &n : p.gw) carport |= std::string(n.u.notice.text, n.u.notice.text_len) == "CARPORT LIGHT";
+  CHECK(carport);
+  CHECK(m && std::string(m->u.notice.text, m->u.notice.text_len) == "PATIO LIGHT");
+  p.a.tap_light(nullptr, 1);  // a double tap
+  p.b.tap_light(nullptr, 1);  // not downstairs
+  p.a.tap_light("Cool 100", 1);
+  p.run(500);
+  m = last_notice(p, NoticeKind::Status);
+  CHECK(notices_of(p, NoticeKind::Status) == 8);
+  CHECK(m && std::string(m->u.notice.text, m->u.notice.text_len) == "PATIO LIGHT Cool 100");
   p.run(20000);
   CHECK(!p.a.view().toast[0]);  // answered: nothing to say
   p.gw_acks = false;
+  p.a.tap_light(nullptr, 1);
+  p.run(500);
+  bool patio = false;
+  for (int i = 0; i < 40 && !patio; i++) {
+    p.run(500);
+    patio = strstr(p.a.view().toast, "patio light") != nullptr;
+  }
+  CHECK(patio);
+  p.run(6000);
   p.a.tap_light();
   bool told = false;
   for (int i = 0; i < 40 && !told; i++) {

@@ -125,9 +125,10 @@ void Controller::tick() {
     if (r.type == MsgType::Notice) {
       // No gateway answered: the notice is dropped. Never No signal: it wasn't for the other panel.
       p_.log("notice: no ACK from the gateway, dropped");
-      if (light_seq_ && r.seq == light_seq_ && ms_diff(now, light_at_) < 60000) {
-        light_seq_ = 0;
-        snprintf(toast_, sizeof(toast_), "Couldn't reach the kitchen light");
+      for (int i = 0; i < 3; i++) {
+        if (!light_seq_[i] || r.seq != light_seq_[i] || ms_diff(now, light_at_[i]) >= 60000) continue;
+        light_seq_[i] = 0;
+        snprintf(toast_, sizeof(toast_), "Couldn't reach the %s light", i == 2 ? "carport" : i ? "patio" : "kitchen");
         toast_until_ = now + 5000;
       }
       continue;
@@ -1265,14 +1266,18 @@ bool Controller::choose_sub(Sub s) {
 // LIGHT: the C6 passes it on as it is (no new gateway firmware), gate_lights.py on the Pi acts on it
 // and the phone pushes ignore it. Sent whatever the notice mask says: it is a button, not a house
 // event. value is the tap's id, so a frame sent twice is one tap. The Pi decides on or off.
-void Controller::tap_light() {
+// A swatch of the button's menu (Mike, 2026-12-28) adds its name and percent: KITCHEN LIGHT Red 60.
+// lamp 1 is the front patio, 2 the carport (Mike, 2026-12-28): PATIO LIGHT, CARPORT LIGHT, each with
+// its own double-tap guard and retry.
+void Controller::tap_light(const char *pick, int lamp) {
   touch();
   if (settings_.floor != Floor::Upstairs) return;
   const uint32_t now = p_.mono_ms();
-  if (light_id_ && ms_diff(now, light_at_) < 800) return;  // a double tap would be on and straight off
+  if (!pick && light_seq_[lamp] && ms_diff(now, light_at_[lamp]) < 800) return;  // a double tap would be on and straight off
   if (!light_id_) light_id_ = (uint16_t)(p_.random32() & 0x7FFF);
   light_id_ = (uint16_t)(light_id_ % 0x7FFF + 1);          // 1 to 32767: value is an i16
-  light_at_ = now;
+  const bool light_waiting = ms_diff(now, light_at_[lamp]) < 5000;
+  light_at_[lamp] = now;
   WallTime w = p_.wall();
   Msg m;
   m.type = MsgType::Notice;
@@ -1280,11 +1285,13 @@ void Controller::tap_light() {
   m.u.notice.floor = (uint8_t)Floor::Upstairs;
   m.u.notice.value = (int16_t)light_id_;
   m.u.notice.time = w.valid ? w.utc : 0;
-  static const char kText[] = "KITCHEN LIGHT";
-  memcpy(m.u.notice.text, kText, sizeof(kText));
-  m.u.notice.text_len = (uint8_t)(sizeof(kText) - 1);
-  light_seq_ = retry_.push(m, me(), now);
-  if (!light_seq_) p_.log("kitchen light: too many notices waiting, dropped");
+  snprintf(m.u.notice.text, sizeof(m.u.notice.text), "%s LIGHT%s%s", lamp == 2 ? "CARPORT" : lamp ? "PATIO" : "KITCHEN", pick ? " " : "", pick ? pick : "");
+  m.u.notice.text_len = (uint8_t)strlen(m.u.notice.text);
+  // One still waiting for its ACK is dropped, so its retry can't land after this one and undo it.
+  RetryQueue::Result r;
+  if (light_seq_[lamp] && light_waiting) retry_.ack(light_seq_[lamp], r);
+  light_seq_[lamp] = retry_.push(m, me(), now);
+  if (!light_seq_[lamp]) p_.log("light: too many notices waiting, dropped");
 }
 
 void Controller::tap_bell() {

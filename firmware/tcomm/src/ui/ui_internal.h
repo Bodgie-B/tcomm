@@ -62,7 +62,7 @@ struct ArtJob {
   tc::Floor floor = tc::Floor::Upstairs;
   int status = 0;              // a Status, or theme::kNoSignal
   tc::Mode mode = tc::Mode::Day;
-  int w = 0;                   // Bell: the tile's width (narrower upstairs)
+  int h = 0;                   // Bell: the tile's height (flat upstairs)
   int key = 0;                 // what the interface asked for, to recognise the result
 };
 
@@ -136,6 +136,7 @@ void open_timer_sheet(tc::Status s);
 void open_sub_sheet(bool animate = true);
 void sub_sheet_refresh();  // render: the outline follows the choice; closes on a status change or idle
 void sub_sheet_closing();  // close_sheet's hook: the previews' pictures go
+void open_light_sheet(int lamp = -1);  // a light's colors: a hold on its button (Mike, 2026-12-28; ui_sheets.cpp); -1: the last one's
 void open_settings();
 void open_time_date();
 void open_test_panel();

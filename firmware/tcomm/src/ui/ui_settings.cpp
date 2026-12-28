@@ -698,6 +698,7 @@ void refresh_sheet() {
       if (idle > 15000) close_sheet();  // PROPOSED: auto-close after 15 s
       break;
     case Sheet::Timer:
+    case Sheet::Light:
       if (idle > 30000) close_sheet();
       break;
     case Sheet::Sub:  // the substatus menu: the status sheet's 15 s

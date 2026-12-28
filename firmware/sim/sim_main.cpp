@@ -124,7 +124,7 @@ class Proxy : public ui::Actions {
   void start_timer(Status s, uint32_t t, Status f) override { g_h->app.start_timer(s, t, f); }
   void choose_sub(Sub s) override { g_h->app.choose_sub(s); }
   void tap_bell() override { g_h->app.tap_bell(); }
-  void tap_light() override { g_h->app.tap_light(); }
+  void tap_light(const char *pick, int lamp) override { g_h->app.tap_light(pick, lamp); }
   void tap_dog() override { g_h->app.tap_dog(); }
   void tap_mail() override { g_h->app.tap_mail(); }
   void tap_nomail() override { g_h->app.tap_nomail(); }
@@ -898,6 +898,33 @@ int main(int argc, char **argv) {
     start(u); capture("97_light_button_day");
     g_touch = {751, 420}; g_pressed = true; pump(200); capture("98_light_button_pressed");
     g_pressed = false; pump(300);
+    // A hold opens the colors (Mike, 2026-12-28), and the light itself isn't touched by it.
+    namespace D = ui::detail;
+    check(D::g_sheet == ui::Sheet::None, "a short tap on the light opens no menu");
+    long_press(751, 420, 900, 400);
+    check(D::g_sheet == ui::Sheet::Light, "a hold on the light opens its colors");
+    capture("light_menu_day");
+    tap(8 + 60 + 2 * 80 + 40, 74 + 62 + 28 + 2 * 63 + 30);  // Red, 60 percent
+    pump(300);
+    check(D::g_sheet == ui::Sheet::Light, "Red 60 picked, the menu stays");
+    capture("light_menu_picked");
+    tap(716, 74 + 30);
+    pump(300);
+    check(D::g_sheet == ui::Sheet::None, "Done closes the light menu");
+    // The front patio's and the carport's buttons to its left (Mike, 2026-12-28).
+    for (int x : {663, 575}) {
+      const bool patio = x == 663;
+      g_touch = {(lv_coord_t)x, 420}; g_pressed = true; pump(200); capture(patio ? "light_patio_pressed" : "light_carport_pressed");
+      g_pressed = false; pump(300);
+      check(D::g_sheet == ui::Sheet::None, "a short tap on it opens no menu");
+      long_press(x, 420, 900, 400);
+      check(D::g_sheet == ui::Sheet::Light, "a hold on it opens its colors");
+      capture(patio ? "light_patio_menu" : "light_carport_menu");
+      tap(716, 74 + 30);
+      pump(300);
+    }
+    g_touch = {660, 320}; g_pressed = true; pump(200); capture("light_bell_pressed");
+    g_pressed = false; pump(300);
     Setup uo = u;
     uo.peer = Status::Open;
     start(uo); g_h->panel.tap_bell(); pump(300); capture("light_bell_delivered");
@@ -921,6 +948,9 @@ int main(int argc, char **argv) {
     Setup n = p1;
     n.me = Floor::Upstairs;
     start(n); capture("99_light_button_night");
+    ui::open_sheet(ui::Sheet::Light); pump(300); capture("light_menu_night");
+    pump(31000);
+    check(ui::detail::g_sheet == ui::Sheet::None, "the light menu closes by itself");
     Setup g = p5;
     g.me = Floor::Upstairs;
     start(g); capture("light_button_golden");
