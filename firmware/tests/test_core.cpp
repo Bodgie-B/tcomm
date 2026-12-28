@@ -4821,6 +4821,43 @@ static void test_notice_mask_and_queue() {
   }
 }
 
+static void test_light_states() {
+  // What the bulbs behind K, P and C are doing (Mike, 2026-12-28): an OUTSIDE with no weather in it.
+  Pair p;
+  p.run(500);
+  auto say = [&](const char *t, uint8_t from = kSenderGateway, uint8_t flags = 0) {
+    Msg o;
+    o.type = MsgType::Outside;
+    o.sender = from;
+    o.seq = g_gw_seq++;
+    o.u.outside = {};
+    o.u.outside.flags = flags;
+    std::strcpy(o.u.outside.phrase, t);
+    uint8_t buf[kMaxMsg];
+    size_t n = encode(o, buf, sizeof(buf));
+    p.a.on_radio(buf, n);
+    p.run(200);
+  };
+  auto is = [&](int k, int pt, int c) { const uint8_t *l = p.a.view().light; return l[0] == k && l[1] == pt && l[2] == c; };
+  CHECK(is(0, 0, 0));
+  gw_outside(p, p.pa.w.utc);
+  p.run(200);
+  const std::string phrase = p.a.view().outside.phrase;
+  say("LIGHTS 210");
+  CHECK(is(2, 1, 0));
+  CHECK(p.a.view().outside.valid && phrase == p.a.view().outside.phrase && !std::strstr(p.b.view().outside.phrase, "LIGHTS"));
+  say("LIGHTS 9/2"); CHECK(is(0, 0, 2));
+  say("LIGHTS 111"); CHECK(is(1, 1, 1));
+  say("LIGHTS 22"); say("Lights 222"); say("LIGHTS 222", kSenderDownstairs);
+  CHECK(is(1, 1, 1));
+  gw_outside(p, p.pa.w.utc);  // weather doesn't touch them
+  p.run(200);
+  CHECK(is(1, 1, 1));
+  p.run(230000); CHECK(is(1, 1, 1));
+  p.run(15000); CHECK(is(0, 0, 0));  // the Pi has gone quiet
+  say("LIGHTS 112"); CHECK(is(1, 1, 2));
+}
+
 static void test_tap_light() {
   // The kitchen light's button (Mike, 2026-12-27): a NOTICE of the status kind with its own text,
   // sent even with that kind off, one id a tap; upstairs only.
@@ -8916,6 +8953,7 @@ int main(int argc, char **argv) {
   test_notice_mask_and_queue();
   test_notice_no_gateway();
   test_tap_light();
+  test_light_states();
   test_presence_filter();
   test_presence_settings_migration();
   test_presence_notice_mask_saved();

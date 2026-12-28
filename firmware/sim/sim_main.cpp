@@ -896,6 +896,15 @@ int main(int argc, char **argv) {
     Setup u = p4;
     u.me = Floor::Upstairs;
     start(u); capture("97_light_button_day");
+    for (int i = 0; i < 4; i++) {  // on, off and no power, in each palette
+      static const Setup *const kLooks[] = {&p4, &p5, &p1, &p6};
+      Setup s = *kLooks[i];
+      s.me = Floor::Upstairs;
+      start(s);
+      g_h->demo.gateway_lights("210"); pump(300);
+      capture(i == 0 ? "light_looks_day" : i == 1 ? "light_looks_golden" : i == 2 ? "light_looks_night" : "light_looks_dusk");
+    }
+    start(u);
     g_touch = {751, 420}; g_pressed = true; pump(200); capture("98_light_button_pressed");
     g_pressed = false; pump(300);
     // A hold opens the colors (Mike, 2026-12-28), and the light itself isn't touched by it.

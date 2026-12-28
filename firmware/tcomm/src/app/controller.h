@@ -319,6 +319,7 @@ struct View {
   uint8_t nstrip;
   FloorView floor[2];   // index by (int)Floor
   OutsideView outside;
+  uint8_t light[3];     // the bulbs behind K, P and C: 0 not answering, 1 off, 2 on
   BellView bell;
   DogView dog;
   MailView mail;
@@ -892,8 +893,11 @@ class Controller : public CalendarSource {
   RetryQueue retry_;
   Dedup dedup_;
   Peer peer_;
+  char lights_[3] = {};      // the same, as the gateway last said (Mike, 2026-12-28)
+  uint32_t lights_at_ = 0;   // and when; after kLightsStaleMs of silence they count as not answering
   OutsideData outside_;
   // A time from the gateway far behind our clock is first left alone; see the OUTSIDE handler.
+  static constexpr uint32_t kLightsStaleMs = 240000;  // the bridge repeats the bulbs' states every minute
   static constexpr int kBackNeeded = 3;          // readings in a row that agree with each other
   static constexpr int64_t kBackSlackS = 5;      // how far one may be off the elapsed time
   static constexpr int32_t kBackMinGapMs = 20000;  // closer than this is a copy, not a new reading

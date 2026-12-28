@@ -187,12 +187,22 @@ void bell_tile(Canvas &c, tc::Mode m, bool pressed, int h) {
 
 // The kitchen light's bulb (Mike, 2026-12-27): a round glass that narrows to the neck, three rows
 // of screw thread and the tip.
-void bulb(Canvas &c, Color glass, Color base) {
+void bulb(Canvas &c, Color glass, Color base, bool lit) {
   c.clear(glass, 0);
   const float x = kBulbW / 2.0f;
-  c.fill_circle(x, 22, 21, glass);
-  const gfx::Pt neck[] = {{x - 18.6f, 32}, {x + 18.6f, 32}, {x + 10, 46}, {x - 10, 46}};
-  c.fill_polygon(neck, 4, glass);
+  if (lit) {
+    c.fill_circle(x, 22, 21, glass);
+    const gfx::Pt neck[] = {{x - 18.6f, 32}, {x + 18.6f, 32}, {x + 10, 46}, {x - 10, 46}};
+    c.fill_polygon(neck, 4, glass);
+  } else {  // up one side, round the top and down the other
+    float px = x - 9, py = 45;
+    for (int i = 0; i <= 25; i++) {
+      const float a = (152 + i * 236 / 24.0f) * 0.0174533f;
+      const float qx = i > 24 ? x + 9 : x + 19 * cosf(a), qy = i > 24 ? 45 : 22 + 19 * sinf(a);
+      c.line(px, py, qx, qy, 3, glass);
+      px = qx, py = qy;
+    }
+  }
   c.line(x - 8, 50.5f, x + 8, 50.5f, 4, base);
   c.line(x - 8, 56, x + 8, 56, 4, base);
   c.line(x - 3, 61, x + 3, 61, 4, base);

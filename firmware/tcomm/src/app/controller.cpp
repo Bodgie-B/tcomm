@@ -1165,7 +1165,14 @@ void Controller::handle(const Msg &m) {
           if (!w.valid || diff > 2 || diff < -2) p_.set_wall(m.u.outside.time, kClockNetwork);
         }
       }
-      if (!(m.u.outside.flags & kOutsideValid)) return;
+      if (!(m.u.outside.flags & kOutsideValid)) {
+        // No weather in it: what the bulbs are doing, "LIGHTS 210" (tcomm_bridge.py; Mike, 2026-12-28).
+        if (m.sender == kSenderGateway && m.u.outside.phrase_len == 10 && !memcmp(m.u.outside.phrase, "LIGHTS ", 7)) {
+          for (int i = 0; i < 3; i++) lights_[i] = m.u.outside.phrase[7 + i] - '0';
+          lights_at_ = now;
+        }
+        return;
+      }
       // HANDOFF (2026-10-30): staleness counts from when this panel received the reading, never from
       // its own time, which is 0 until the Pi's clock has synced and can be wrong before that.
       outside_.got_mono = now;
@@ -3550,6 +3557,10 @@ void Controller::build_view() {
 
   fill_floor(v.floor[(int)settings_.floor], true);
   fill_floor(v.floor[(int)other_floor(settings_.floor)], false);
+
+  // The light buttons
+  const bool heard = ms_diff(now, lights_at_) < (int32_t)kLightsStaleMs;
+  for (int i = 0; i < 3; i++) v.light[i] = heard && (lights_[i] == 1 || lights_[i] == 2) ? lights_[i] : 0;
 
   // Outside
   bool fresh = outside_fresh(now);

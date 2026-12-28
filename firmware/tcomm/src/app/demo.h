@@ -68,6 +68,7 @@ class Demo {
   void peer_tap_nomail();                  // the other floor taps its no-mail badge (Mike, 2026-11-18)
   void gateway_toggle_lucy();              // LucyGate in/out button
   void gateway_next_outside();             // a WeatherGate reading (the board samples, then Zambretti ones)
+  void gateway_lights(const char *s);       // the bulbs behind K, P and C, a digit each: 0 not answering, 1 off, 2 on
   void next_auto_answer();
   int next_phase();                        // cycles the six phases, then back to the real clock
 
@@ -83,6 +84,9 @@ class Demo {
   Controller &peer() { return *peer_; }
 
  private:
+  char lights_[4] = "211";
+  uint32_t lights_due_ = 0;  // when the fake gateway next says them
+  uint16_t light_seq_ = 0;
   struct Frame { uint8_t data[kMaxMsg]; uint8_t len; bool to_panel; };
   void queue(bool to_panel, const uint8_t *data, size_t len);
   void gateway_send(Msg m);

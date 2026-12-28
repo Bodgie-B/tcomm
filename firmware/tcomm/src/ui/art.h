@@ -35,7 +35,7 @@ void bell_tile(gfx::Canvas &c, tc::Mode m, bool pressed, int h = kFloorH);  // k
 // words to the right), over a row of three light buttons: carport, front patio, kitchen. Downstairs
 // keeps the tall doorbell and has no light buttons.
 constexpr int kBellRowH = 90, kLightW = 74, kLightH = 91, kLightStep = 88, kBulbW = 46, kBulbH = 64;
-void bulb(gfx::Canvas &c, gfx::Color glass, gfx::Color base);  // kBulbW x kBulbH
+void bulb(gfx::Canvas &c, gfx::Color glass, gfx::Color base, bool lit);  // kBulbW x kBulbH; not lit: only its outline
 // The doorbell's bell, its own picture so it can shake and turn red (Mike, 2026-10-26): kBellPic
 // square, placed at tile (kBellPicX, kBellPicY) it sits where the boards have it.
 constexpr int kBellPic = 56, kBellPicX = 97, kBellPicY = 54;

@@ -37,7 +37,18 @@ void Demo::queue(bool to_panel, const uint8_t *data, size_t len) {
 }
 
 void Demo::from_panel(uint8_t to, const uint8_t *data, size_t len) {
-  if (to == kSenderGateway) return;  // ACKs to the fake gateway go nowhere
+  if (to == kSenderGateway) {  // only the light buttons reach the fake gateway: it plays the bulbs
+    Msg m;
+    if (!decode(data, len, m) || m.type != MsgType::Notice || m.u.notice.kind != (uint8_t)NoticeKind::Status) return;
+    const char *t = m.u.notice.text;
+    char *l = &lights_[*t == 'K' ? 0 : *t == 'P' ? 1 : 2];
+    const char *pick = strstr(t, "LIGHT");
+    if (!pick || *l == '0' || m.seq == light_seq_) return;
+    light_seq_ = m.seq;
+    *l = pick[5] || *l == '1' ? '2' : '1';
+    lights_due_ = host_.mono_ms() + 400;
+    return;
+  }
   queue(false, data, len);
 }
 
@@ -48,6 +59,7 @@ void Demo::from_peer(uint8_t to, const uint8_t *data, size_t len) {
 
 void Demo::tick() {
   if (!panel_) return;
+  if (ms_diff(host_.mono_ms(), lights_due_) >= 0) gateway_lights(lights_);
   // Deliver what was queued before this tick; replies generated now go out on the next one,
   // which gives the loopback a realistic one-tick latency.
   int n = q_n_;
@@ -148,6 +160,16 @@ void Demo::gateway_outside(int16_t t, uint8_t h, Forecast f, const char *phrase,
   m.u.outside.forecast = (uint8_t)f;
   m.u.outside.time = w.valid ? w.utc : 0;
   strncpy(m.u.outside.phrase, phrase, kMaxPhrase);
+  gateway_send(m);
+}
+
+void Demo::gateway_lights(const char *s) {
+  memmove(lights_, s, 3);
+  lights_due_ = host_.mono_ms() + 60000;
+  Msg m;
+  m.type = MsgType::Outside;
+  m.u.outside = {};
+  snprintf(m.u.outside.phrase, sizeof(m.u.outside.phrase), "LIGHTS %.3s", lights_);
   gateway_send(m);
 }
 

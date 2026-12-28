@@ -163,7 +163,8 @@ int g_bell_h = 0, g_bell_art_h = 0;  // the tile's height: as laid out, and as d
 // The light buttons in a row under it, upstairs only (Mike, 2026-12-28), from the right: 0 kitchen (K),
 // 1 the front patio (P), 2 the carport (C). All show the one picture of a bulb.
 lv_obj_t *g_light[3];
-Art g_light_art;
+Art g_light_art[2];           // the bulb: its outline (off), and filled (on)
+uint8_t g_light_look[3] = {9, 9, 9};
 constexpr int kBulbY = (art::kLightH - art::kBulbH) / 2;
 int g_light_mode = -1;
 // Mike, 2026-11-26: the other floor's substatus in words in DOORBELL's place (BellView::words), and
@@ -1058,7 +1059,7 @@ void build_main() {
   center_x(g_bell_word, art::kSideW / 2, text_width("DOORBELL", J30));
   g_bell_line = label(g_bell_cont, B20, hex(0xFBF1DC), 0, board_y(B20, 163));  // the doorbell's progress, under the word
 
-  g_light_art.make(art::kBulbW, art::kBulbH, true);
+  for (Art &a : g_light_art) a.make(art::kBulbW, art::kBulbH, true);
   for (int i = 0; i < 3; i++) {
     lv_obj_t *b = g_light[i] = box(scr, 788 - art::kLightW - i * art::kLightStep, 279 + art::kFloorH - art::kLightH, art::kLightW, art::kLightH, hex(0), 24);
     lv_obj_set_style_bg_opa(b, LV_OPA_80, 0);
@@ -1504,16 +1505,28 @@ void two_lines(const char *t, const lv_font_t *f, char *out, size_t cap) {
 
 void render_light(const View &v) {
   const bool on = v.me == Floor::Upstairs && g_bell_mode >= 0;
-  if (on && g_light_mode != g_bell_mode) {  // its colours change with the doorbell's
+  const bool recolor = on && g_light_mode != g_bell_mode;  // its colours change with the doorbell's
+  if (recolor) {
     const theme::Palette &pal = theme::palette((Mode)g_bell_mode);
-    art::bulb(g_light_art.cv, pal.gold, pal.door_text);
-    for (lv_obj_t *b : g_light) {
-      lv_obj_set_style_bg_color(b, C(pal.doorbell), 0);
-      lv_obj_set_style_border_color(b, C(pal.gold), LV_STATE_PRESSED);
-      g_light_art.show(lv_obj_get_child(b, 0));
-      lv_obj_set_style_text_color(lv_obj_get_child(b, 1), C(pal.doorbell), 0);
-    }
+    for (int i = 0; i < 2; i++) art::bulb(g_light_art[i].cv, pal.gold, pal.door_text, i);
+    for (lv_obj_t *b : g_light) lv_obj_set_style_border_color(b, C(pal.gold), LV_STATE_PRESSED);
     g_light_mode = g_bell_mode;
+  }
+  // Mike, 2026-12-28: all grey = the bulb has no power (or can't be reached), an outline = connected
+  // but dark, filled = on.
+  for (int i = 0; on && i < 3; i++) {
+    const uint8_t look = v.light[i];
+    if (!recolor && look == g_light_look[i]) continue;
+    g_light_look[i] = look;
+    const theme::Palette &pal = theme::palette((Mode)g_bell_mode);
+    const Color grey = g_bell_mode == (int)Mode::Night ? hex(0x5E5C62) : hex(0x9A979C);
+    lv_obj_t *pic = lv_obj_get_child(g_light[i], 0);
+    g_light_art[look == 2].show(pic);
+    lv_obj_set_style_img_recolor(pic, C(grey), 0);
+    lv_obj_set_style_img_recolor_opa(pic, look ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(lv_obj_get_child(g_light[i], 1), C(look == 2 ? pal.doorbell : look ? pal.gold : grey), 0);
+    lv_obj_set_style_bg_color(g_light[i], C(look ? pal.doorbell : hex(0x3A383E)), 0);
+    lv_obj_set_style_bg_opa(g_light[i], look ? LV_OPA_80 : LV_OPA_50, 0);
   }
   for (lv_obj_t *b : g_light) show(b, on);
 }
