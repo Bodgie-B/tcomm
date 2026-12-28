@@ -91,7 +91,7 @@ Without a coin cell, both panels lose the time in a household power cut. Copying
 
 ## Ringtones (2026-10-24)
 
-- 17 ringtones, synthesized on the panel. Only the chosen one is held in PSRAM (room for the longest, Westminster, 736 KB); choosing another renders it in its place before it plays.
+- 10 ringtones (17 at first; Westminster went on 2026-12-28), synthesized on the panel. Only the chosen one is held in PSRAM (room for the longest, Westminster, 736 KB); choosing another renders it in its place before it plays.
 - First build: Westminster took 2.25 s to render and all sounds 2.8 s. The Arduino build's -Os had put the sine lookup in its own function, called for every sample with the registers spilled to the stack (about 100 cycles a sample). With `#pragma GCC optimize("O2")` in synth.cpp and struck partials back on the old rotating phasor (10 instructions a sample), the render times measured with serial `ring N` are:
   - Westminster 424 ms at boot (410 ms when chosen), all sounds ready 582 ms after start-up (the old engine took 1.67 s for its five).
   - Ding-dong 110, Rising chime 187, Church bells 363, Rounds 668, Music box 305, Old bell 387 ms.

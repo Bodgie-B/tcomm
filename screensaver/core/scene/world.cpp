@@ -716,8 +716,7 @@ void worldTick(World& w, Rng& rng, Renderer& r) {
   streamTrack(w, r);
   reedsTrack(w, r);
 #if SS_XMAS
-  xmasAmbient(w);    // the Christmas season (xmas.h): the wheel's turn and the sparks; nothing outside it
-  xmasTrack(w, r);
+  xmasTrack(w, r);   // the Christmas mockups (xmas.h): nothing unless posed
 #endif
 }
 

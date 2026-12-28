@@ -141,13 +141,6 @@ struct Rand {
 
 const float E6 = 1318.51f, D6 = 1174.66f, C6 = 1046.50f, G5 = 783.99f, G6 = 1567.98f;
 
-void westminster(Song &s) {
-  // Changes 4 and 5 of the Westminster Quarters, the usual doorbell version.
-  const float notes[8][2] = {{E6, 0.0f}, {C6, 0.6f}, {D6, 1.2f}, {G5, 1.8f},
-                             {G5, 3.0f}, {D6, 3.6f}, {E6, 4.2f}, {C6, 4.8f}};
-  for (const auto &n : notes) strike(s, n[0], n[1], 3.5f, kBar);
-}
-
 void ding_dong(Song &s) {
   strike(s, E6, 0.0f, 3.0f, kBar);
   strike(s, C6, 0.7f, 2.5f, kBar);
@@ -303,9 +296,9 @@ struct Ringtone {
   ToneGroup group;
   Builder build;
 };
-// In list order. Ids 4 (Rounds), 6 (Old bell), 9 (Robin), 14 (Crickets) and 15 (Loon) are retired.
+// In list order. Ids 0 (Westminster), 4 (Rounds), 6 (Old bell), 9 (Robin), 14 (Crickets) and 15 (Loon) are retired.
 const Ringtone kRingtones[kRingtoneCount] = {
-    {0, "Westminster", ToneGroup::Standard, westminster},   {1, "Ding-dong", ToneGroup::Standard, ding_dong},
+    {1, "Ding-dong", ToneGroup::Standard, ding_dong},
     {2, "Rising chime", ToneGroup::Standard, rising_chime}, {3, "Church bells", ToneGroup::Standard, church_bells},
     {5, "Music box", ToneGroup::Standard, music_box},       {7, "Chickadee", ToneGroup::Nature, chickadee},
     {8, "Cardinal", ToneGroup::Nature, cardinal},           {10, "Wind chimes", ToneGroup::Nature, wind_chimes},
@@ -319,16 +312,21 @@ int index_of(uint8_t id) {
   return -1;
 }
 
+void soft_chime(Song &s) {  // Busy, and the doorbell with no ringtone chosen: one gentle two-note chime
+  strike(s, E6, 0.0f, 1.8f, kBar);
+  strike(s, C6, 0.5f, 2.0f, kBar);
+}
+
 void build(Song &s, Sound sound, uint8_t ringtone) {
   switch (sound) {
     case Sound::Chime: {
       int i = index_of(ringtone);
-      kRingtones[i < 0 ? 0 : i].build(s);
+      if (i < 0) soft_chime(s);
+      else kRingtones[i].build(s);
       break;
     }
-    case Sound::SoftChime:  // Busy: one gentle two-note chime
-      strike(s, E6, 0.0f, 1.8f, kBar);
-      strike(s, C6, 0.5f, 2.0f, kBar);
+    case Sound::SoftChime:
+      soft_chime(s);
       break;
     case Sound::ReplyYes:  // Come on: rising
       strike(s, C6, 0.0f, 0.4f, kBlip);
@@ -546,7 +544,7 @@ uint8_t ringtone_id(int index) { return kRingtones[index >= 0 && index < kRingto
 int ringtone_index(uint8_t id) { return index_of(id); }
 const char *ringtone_name(uint8_t id) {
   int i = index_of(id);
-  return kRingtones[i < 0 ? 0 : i].name;
+  return i < 0 ? "Not chosen" : kRingtones[i].name;
 }
 ToneGroup ringtone_group(uint8_t id) {
   int i = index_of(id);
@@ -560,7 +558,7 @@ uint8_t ringtone_from_saved(uint16_t version, uint8_t old) {
   // Version 2: 11 was Water drops (gone), 12-16 the five nature ones added after it. Into version
   // 3, whose numbers are today's ids.
   if (version <= 2) old = old == 11 ? 0 : (old >= 12 ? (uint8_t)(old - 1) : old);
-  return index_of(old) >= 0 ? old : 0;  // a retired id: Westminster
+  return index_of(old) >= 0 ? old : 0;  // a retired id: none chosen
 }
 
 size_t synth_frames(Sound s, uint8_t ringtone) {

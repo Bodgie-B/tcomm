@@ -684,7 +684,7 @@ static void test_synth(const char *wav_dir) {
   std::string dir = wav_dir ? wav_dir : "";
   for (int i = 1; i < 4; i++) check_sound((Sound)i, 0, wav_dir ? dir + "/" + names[i] + ".wav" : "");
 
-  // The ringtones: names and ids are unique, the groups hold 5 and 6, and each is a proper sound.
+  // The ringtones: names and ids are unique, the groups hold 4 and 6, and each is a proper sound.
   int in_group[2] = {};
   size_t longest = 0;
   for (int i = 0; i < kRingtoneCount; i++) {
@@ -705,12 +705,16 @@ static void test_synth(const char *wav_dir) {
     }
     check_sound(Sound::Chime, id, file);
   }
-  CHECK(in_group[0] == 5 && in_group[1] == 6);
+  CHECK(in_group[0] == 4 && in_group[1] == 6);
   CHECK(longest == synth_max_chime_frames());
-  // Saved settings hold ids. Those of removed ringtones (and anything unknown) mean Westminster.
-  CHECK_STR(ringtone_name(0), "Westminster");
+  // Saved settings hold ids. Those of removed ringtones (and anything unknown) mean none chosen:
+  // the soft chime. Every one still in the list stays as it was saved.
+  CHECK_STR(ringtone_name(0), "Not chosen");
+  CHECK(ringtone_index(0) < 0 && synth_frames(Sound::Chime, 0) == synth_frames(Sound::SoftChime, 0));
+  for (uint8_t kept : {1, 2, 3, 5, 7, 8, 10, 11, 12, 13}) CHECK(ringtone_index(kept) >= 0 && ringtone_from_saved(3, kept) == kept);
+  check_sound(Sound::Chime, 0, "");
   CHECK_STR(ringtone_name(1), "Ding-dong");
-  for (uint8_t gone : {4, 6, 9, 14, 15, 16, 200}) CHECK(ringtone_index(gone) < 0 && ringtone_from_saved(3, gone) == 0);
+  for (uint8_t gone : {0, 4, 6, 9, 14, 15, 16, 200}) CHECK(ringtone_index(gone) < 0 && ringtone_from_saved(3, gone) == 0);
   CHECK_STR(ringtone_name(ringtone_from_saved(3, 12)), "Woodpecker");
   CHECK_STR(ringtone_name(ringtone_from_saved(3, 13)), "Frogs");
   // Versions 1 and 2 numbered them differently.
@@ -721,7 +725,7 @@ static void test_synth(const char *wav_dir) {
   CHECK(ringtone_from_saved(2, 11) == 0 && ringtone_from_saved(2, 15) == 0);  // Water drops, Crickets
   CHECK_STR(ringtone_name(ringtone_from_saved(2, 12)), "Nightingale");
   CHECK(ringtone_from_saved(2, 16) == 0);  // Loon
-  CHECK_STR(ringtone_name(200), "Westminster");  // out of range falls back to the first
+  CHECK_STR(ringtone_name(200), "Not chosen");
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -97,7 +97,7 @@ static uint16_t load_settings_old(tc::Settings &out) {
 bool load_settings(tc::Settings &s) {
   tc::Settings tmp;
   // Versions 1 and 2 had the same layout; only the ringtone numbers moved. A ringtone that has
-  // been removed since it was saved becomes Westminster, and the other settings stay. Versions 4,
+  // been removed since it was saved becomes 0, none chosen, and the other settings stay. Versions 4,
   // 5 and 6 added fields at the end; 7 and 8 only widened the notice mask.
   uint16_t version = load_blob("settings", kSettingsVersion, tmp) ? kSettingsVersion : load_settings_old(tmp);
   if (!version) return false;

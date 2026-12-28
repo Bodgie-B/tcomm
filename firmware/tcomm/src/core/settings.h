@@ -18,13 +18,13 @@ enum class NightLevel : uint8_t { Dim = 0, Dimmer = 1, Dimmest = 2 };
 struct Settings {
   Floor floor = Floor::Downstairs;  // "THIS UNIT IS"; the boards show the downstairs unit
 
-  // Sound. MIKE (2026-10-21): Westminster an octave up at 90 by day; 80 is right at night.
+  // Sound. MIKE (2026-10-21): the chime at 90 by day; 80 is right at night.
   uint8_t volume = 90;
   uint8_t quiet_volume_cap = 80;
   uint16_t quiet_start_min = 22 * 60;  // PROPOSED quiet hours 10 PM to 7 AM
   uint16_t quiet_end_min = 7 * 60;
   uint8_t soft_chime_drop = 15;        // PROPOSED: Busy's soft chime plays this much below the volume
-  uint8_t ringtone = 0;                // 0 = Westminster (MIKE), 1 = two-note ding-dong
+  uint8_t ringtone = 0;                // an id from synth.h; 0 = none chosen yet (the soft chime plays)
 
   // HANDOFF behavior table, changeable in Settings later.
   KnockRule knock[kStatusCount] = {

@@ -1010,7 +1010,7 @@ int main(int argc, char **argv) {
   }
   start(p4); ui::open_sheet(ui::Sheet::TimeDate); pump(300); capture("25_time_and_date");
   start(p2); ui::open_sheet(ui::Sheet::Status); pump(400); capture("26_status_sheet_evening");
-  // The ringtone list: the top with Westminster chosen, then the nature ones with Chickadee chosen.
+  // The ringtone list: the top with none chosen, then the nature ones with Chickadee chosen.
   start(p4); ui::open_sheet(ui::Sheet::Ringtone); pump(300); capture("27_ringtones");
   {
     start(p4);
